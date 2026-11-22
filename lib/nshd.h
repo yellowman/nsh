@@ -25,7 +25,7 @@
 #define NSHD_SOCKET	"/var/run/nshd.sock"	/* 0660, group nshadmin */
 #define NSHD_RO_SOCKET	"/var/run/nshd.ro.sock"	/* 0666 */
 
-#define NSHD_VERSION	13	/* protocol version of clients and nshd */
+#define NSHD_VERSION	14	/* protocol version of clients and nshd */
 #define NSHD_TEXT	8192	/* text in one message, at most */
 #define NSHD_WORDS	256	/* a show's words, at most */
 #define NSHD_LINE	1024	/* a line of configuration, with its NUL */
@@ -187,8 +187,9 @@ struct nshd_watch {
 #define NSHD_WATCH_AUTHLOG	0x10	/* /var/log/authlog, with admin */
 #define NSHD_WATCH_PFLOG	0x20	/* pf's logged packets, as tcpdump */
 #define NSHD_WATCH_PAST		0x40	/* a log's last 64 KB first, not 2 */
+#define NSHD_WATCH_PERMS	0x80	/* the session's own permissions */
 #define NSHD_WATCH_LOGS		0x3c
-#define NSHD_WATCH_ALL		0x7f
+#define NSHD_WATCH_ALL		0xff
 
 /* a notice, then its text, if it has one, of NSHD_TEXT at most */
 struct nshd_notice {
@@ -211,6 +212,9 @@ struct nshd_notice {
 #define NSHD_NOTICE_LOG		9	/* text read from log n, where n is */
 					/* the log's watch bit */
 #define NSHD_NOTICE_LOGEND	10	/* the log n is no longer followed */
+#define NSHD_NOTICE_PERMS	11	/* the session's permissions are n; */
+					/* sent at watch start, and when */
+					/* login users or classes lower them */
 
 /* rollback n, or show rollback n */
 struct nshd_rollback {

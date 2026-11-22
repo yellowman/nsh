@@ -74,6 +74,8 @@ static struct imsgbuf	sib;
 static int	nshd_next(struct imsgbuf *, struct imsg *, const sigset_t *);
 static int	nshd_open(char *, struct imsgbuf *, int32_t *);
 static int	nshd_has(int, int);
+static int	nshd_allows(int32_t, int, int);
+static void	nshd_perms(struct imsg *, int32_t *);
 static int	nshd_ask(int, uint32_t, const void *, size_t, struct facts_in *,
 		    int32_t *);
 static void	nshd_sigint(int);
@@ -208,11 +210,20 @@ nshd_has(int need, int why)
 	}
 	imsgbuf_clear(&ib);
 	close(fd);
+	return (nshd_allows(perms, need, why));
+}
+
+/* nshd_has(), for a session's perms */
+static int
+nshd_allows(int32_t perms, int need, int why)
+{
 	if (perms != -1 && (perms & need) != 0)
 		return (1);
 	if (why)
 		printf("%% Not allowed: your login class does not have the %s "
-		    "permission\n", need == NSHD_EXEC ? "exec" : "operate");
+		    "permission\n", need == NSHD_EXEC ? "exec" :
+		    need == NSHD_VIEW ? "view" : need == NSHD_CONSOLE ?
+		    "console" : "operate");
 	return (0);
 }
 
@@ -243,6 +254,118 @@ nshd_runs(const char *cmd)
 	if (need == 0)
 		return (1);
 	return (nshd_has(need, 1));
+}
+
+/* a notice of the session's permissions, on imsg: into *perms */
+static void
+nshd_perms(struct imsg *imsg, int32_t *perms)
+{
+	struct nshd_notice	 nt;
+	struct ibuf		 b;
+
+	if (imsg_get_type(imsg) == IMSG_CTL_NOTICE &&
+	    imsg_get_ibuf(imsg, &b) == 0 &&
+	    ibuf_get(&b, &nt, sizeof(nt)) == 0 &&
+	    nt.kind == NSHD_NOTICE_PERMS)
+		*perms = nt.n;
+}
+
+/*
+ * 1 if the login class allows a VM's console, with ib a session watching
+ * perms for the caller to close (fd -1 for root); else 0 after printing why.
+ */
+int
+nshd_console(struct imsgbuf *ib)
+{
+	struct nshd_watch	 w;
+	struct nshd_result	 r;
+	struct imsg		 imsg;
+	struct ibuf		 b;
+	int32_t			 perms = -1;
+	int			 fd;
+
+	ib->fd = -1;
+	if (getuid() == 0)
+		return (1);
+	if ((fd = nshd_open(NSHD_SOCKET, ib, NULL)) == -1) {
+		nshd_why();
+		return (0);
+	}
+	/* watch perms; nshd sends the current ones before its result */
+	memset(&w, 0, sizeof(w));
+	w.what = NSHD_WATCH_PERMS;
+	if (imsg_compose(ib, IMSG_CTL_WATCH, 0, 0, -1, &w, sizeof(w)) == -1 ||
+	    imsgbuf_flush(ib) == -1) {
+		printf("%% nshd: %s\n", strerror(errno));
+		goto refused;
+	}
+	for (;;) {
+		if (nshd_next(ib, &imsg, NULL) == -1) {
+			printf("%% nshd: gone before it answered\n");
+			goto refused;
+		}
+		if (imsg_get_type(&imsg) == IMSG_CTL_RESULT)
+			break;
+		if (imsg_get_type(&imsg) == IMSG_CTL_OUTPUT &&
+		    imsg_get_ibuf(&imsg, &b) == 0)
+			fwrite(ibuf_data(&b), 1, ibuf_size(&b), stdout);
+		else
+			nshd_perms(&imsg, &perms);
+		imsg_free(&imsg);
+	}
+	if (imsg_get_data(&imsg, &r, sizeof(r)) == -1) {
+		printf("%% nshd: a result nsh cannot read\n");
+		r.status = 1;
+	}
+	imsg_free(&imsg);
+	/* a lowering read with the result: poll(2) would not see it */
+	while (imsgbuf_get(ib, &imsg) == 1) {
+		nshd_perms(&imsg, &perms);
+		imsg_free(&imsg);
+	}
+	/* nshd said why if refused */
+	if (r.status == 0 && nshd_allows(perms, NSHD_VIEW, 1) &&
+	    nshd_allows(perms, NSHD_CONSOLE, 1))
+		return (1);
+ refused:
+	imsgbuf_clear(ib);
+	close(fd);
+	ib->fd = -1;
+	return (0);
+}
+
+/* read ib: 0 while the user has view and console, else 1 after printing why */
+int
+nshd_lowered(struct imsgbuf *ib)
+{
+	struct nshd_notice	 nt;
+	struct imsg		 imsg;
+	struct ibuf		 b;
+	int			 n = -1, lost = 0;
+
+	if (imsgbuf_read(ib) == 1)
+		while ((n = imsgbuf_get(ib, &imsg)) == 1) {
+			if (!lost && imsg_get_type(&imsg) == IMSG_CTL_NOTICE &&
+			    imsg_get_ibuf(&imsg, &b) == 0 &&
+			    ibuf_get(&b, &nt, sizeof(nt)) == 0 &&
+			    nt.kind == NSHD_NOTICE_PERMS &&
+			    (!nshd_allows(nt.n, NSHD_VIEW, 0) ||
+			    !nshd_allows(nt.n, NSHD_CONSOLE, 0))) {
+				printf("\r\n%% Not allowed: your login class "
+				    "no longer has the %s permission\r\n",
+				    nshd_allows(nt.n, NSHD_VIEW, 0) ?
+				    "console" : "view");
+				lost = 1;
+			}
+			imsg_free(&imsg);
+		}
+	if (n == -1 && !lost) {
+		printf("\r\n%% nshd ended the session; console "
+		    "closed\r\n");
+		lost = 1;
+	}
+	fflush(stdout);
+	return (lost);
 }
 
 /*

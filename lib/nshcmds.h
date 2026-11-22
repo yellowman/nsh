@@ -61,6 +61,7 @@ int nreboot(int, char **, ...);
 int halt(int, char **, ...);
 int powerdown(int, char **, ...);
 int vmcmd(int, char **, ...);
+int vm_console(char *, int);
 int doconfig(int, char **, ...);
 
 /* and their help */

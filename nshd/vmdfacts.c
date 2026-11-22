@@ -1,5 +1,6 @@
 /*
  * Copyright (c) 2026 Chris Cappuccio <chris@nmedia.net>
+ * Copyright (c) 2014 Mike Larkin <mlarkin@openbsd.org>
  *
  * Permission to use, copy, modify, and distribute this software for any
  * purpose with or without fee is hereby granted, provided that the above
@@ -77,7 +78,7 @@ vmd_state(unsigned int mask)
 	return (VMS_UNKNOWN);
 }
 
-/* vi, as a record: a pid and memory used only if it runs, and no tty */
+/* vi as a record; if it runs, pid, memory used and its tty */
 static int
 vmd_record(struct facts_out *o, const struct vmop_info_result *vi)
 {
@@ -92,6 +93,11 @@ vmd_record(struct facts_out *o, const struct vmop_info_result *vi)
 	if (vi->vir_creator_pid != 0 && vi->vir_id != 0) {
 		facts_u64(&v[VM_PID], vi->vir_creator_pid);
 		facts_u64(&v[VM_USED], vi->vir_used_size);
+		/* the tty, for nsh's vm console */
+		if (vi->vir_ttyname[0] != '\0' &&
+		    memchr(vi->vir_ttyname, '\0',
+		    sizeof(vi->vir_ttyname)) != NULL)
+			facts_string(&v[VM_TTY], vi->vir_ttyname);
 	}
 	facts_u64(&v[VM_VCPUS], vi->vir_ncpus);
 	facts_u64(&v[VM_MEMORY], vi->vir_memory_size);

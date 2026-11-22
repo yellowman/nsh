@@ -215,9 +215,12 @@ A session that is lowered keeps what system had already begun for it,
 which runs to its end.
 Everything else follows the new class: a log it may no longer follow
 stops, a configuration that reaches it afterwards comes without
-password hashes even if it asked before, and a session in
+password hashes even if it asked before, a session in
 .Cm configure
-that lost admin may only leave.
+that lost admin may only leave, and a VM's console ends if its user
+lost view or console, because the console's session watches the user's
+permissions (see
+.Sx WATCHING ) .
 .Pp
 nsh opens a session before each program it runs and reads that
 session's permissions, so a lost exec or operate counts at the next
@@ -509,6 +512,9 @@ A log file followed begins with the lines in its last 2 kilobytes, or
 its last 64 if the watch asks for more of its past, as
 .Xr nshdeck 8
 does.
+A session may also watch its own permissions, as nsh does while it
+runs a VM's console: config sends them when the watch begins, and again
+each time a commit or rollback lowers them.
 .Sh FAILURE
 Nothing is started again.
 .Bl -tag -width Ds

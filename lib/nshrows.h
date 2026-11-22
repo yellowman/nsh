@@ -51,7 +51,7 @@ char
 	nreboothelp[] =	"Reboot the system",
 	halthelp[] =	"Halt the system",
 	powerdownhelp[] ="Power the system down",
-	vmhelp[] =	"Start, stop, pause or unpause a VM",
+	vmhelp[] =	"Control a VM, or attach to its console",
 	helphelp[] =	"Print help information",
 	manhelp[] =	"Display the NSH manual";
 
@@ -61,6 +61,7 @@ struct ghs vmtab[] = {
 	{ "stop",	"Ask a VM to shut down",	CMPL0 NULL, 0 },
 	{ "pause",	"Pause a VM",			CMPL0 NULL, 0 },
 	{ "unpause",	"Unpause a VM",			CMPL0 NULL, 0 },
+	{ "console",	"Attach to a VM's serial console", CMPL0 NULL, 0 },
 	{ NULL, NULL, NULL, NULL, 0 }
 };
 

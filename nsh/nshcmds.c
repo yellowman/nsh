@@ -1113,18 +1113,32 @@ powerdown(int argc, char **argv, ...)
 	return do_reboot(RB_POWERDOWN);
 }
 
-/* vm start|stop|pause|unpause VM: nshd asks vmd as the user */
+/*
+ * vm start|stop|pause|unpause VM: nshd asks vmd as the user.
+ * vm console VM and vm start VM console: attach in nsh itself (console.c).
+ */
 int
 vmcmd(int argc, char **argv, ...)
 {
-	struct ghs *a;
+	struct ghs *a = NULL;
+	int console = 0;
 
-	if (argc != 3 || (a = (struct ghs *)genget(argv[1], (char **)vmtab,
-	    sizeof(struct ghs))) == NULL || Ambiguous(a)) {
-		printf("%% vm start|stop|pause|unpause <VM>\n");
+	if (argc >= 2)
+		a = (struct ghs *)genget(argv[1], (char **)vmtab,
+		    sizeof(struct ghs));
+	if (a != NULL && !Ambiguous(a) && argc == 4 &&
+	    strcmp(a->name, "start") == 0 && isprefix(argv[3], "console"))
+		console = 1;
+	if (a == NULL || Ambiguous(a) || (argc != 3 && !console)) {
+		printf("%% vm start|stop|pause|unpause|console <VM>\n");
+		printf("%% vm start <VM> console\n");
 		return -1;
 	}
+	if (strcmp(a->name, "console") == 0)
+		return vm_console(argv[2], 0);
 	argv[1] = a->name;
+	if (console)
+		return vm_console(argv[2], 1);
 	return op_ask("vm", argc, argv, 0);
 }
 

@@ -438,7 +438,8 @@ and after each bind.
 If a sequence of keys other than ESC and one key is bound to either,
 the editor gets its default bindings back.
 .It Cm console
-A VM's serial console, which also needs view.
+A VM's serial console, which also needs view:
+.Ic vm console .
 Console gives neither operate nor exec, so a user with view and console
 can attach to a VM's console but cannot start or stop the VM.
 The user's own account must also be able to open the console's
@@ -7038,9 +7039,14 @@ Proceed with powerdown? [yes/no] yes
 .Ed
 .Pp
 .Tg vm
+.Tg console
 .Ic vm
-.Cm start | stop | pause | unpause
+.Cm start | stop | pause | unpause | console
 .Ar VM
+.Pp
+.Ic vm start
+.Ar VM
+.Cm console
 .Pp
 Have
 .Xr vmd 8
@@ -7057,7 +7063,7 @@ and
 .Cm unpause
 wait until vmd lists the VM as paused, or no longer paused, for up to
 five seconds.
-The command needs the operate permission, and nshd refuses it on a VM
+These need the operate permission, and nshd refuses them on a VM
 guest, as it refuses vmd.
 .Pp
 E.g. start the VM called www
@@ -7065,6 +7071,62 @@ E.g. start the VM called www
 nsh> vm start www
 % VM www started, tty /dev/ttyp3
 .Ed
+.Pp
+.Cm console
+attaches nsh's terminal to the VM's serial console, as
+.Ic vmctl console
+does with
+.Xr cu 1 .
+.Cm start
+with
+.Cm console
+starts the VM and then attaches, as
+.Ic vmctl start -c
+does, so the console shows the VM's boot.
+If the VM is already running, nsh says so and attaches.
+If the start fails for another reason, nsh says why and stops there.
+The console needs the view and console permissions, and
+.Cm start
+with
+.Cm console
+also needs operate.
+.Pp
+nsh opens the VM's tty itself, as the user, so the tty's own
+permissions also apply.
+Like cu, nsh takes exclusive use of the tty: while it holds it, any
+other console of the VM, from nsh, nshdeck or vmctl, is refused.
+When a console is in use, nsh says so.
+Once the tty is open, nsh looks up the VM again, and refuses the
+console if the VM changed in the meantime.
+The system log records who attached to a VM's console, and when they
+left it.
+The console ends if the login class loses view or console when login
+users or classes change, or if
+.Xr nshd 8
+ends nsh's session; anything typed and not yet sent is dropped.
+It ends as well on a SIGINT, SIGTERM or SIGHUP sent to nsh, which then
+takes the signal once the terminal is as it was.
+nsh reads typed bytes only as fast as the VM takes them, and the VM's
+only as fast as the terminal shows them, so none is dropped and a slow
+terminal does not delay the console's end.
+When the console is left, or nsh's input ends, nsh sends what is still
+waiting, and gives up after a second in which none of it is taken.
+.Pp
+As in cu, a tilde at the start of a line, after a carriage return,
+begins an escape:
+.Bl -tag -width "~. or ~^D" -offset indent -compact
+.It Ic ~. No or Ic ~^D
+Leave the console.
+.It Ic ~#
+Send a BREAK for a second.
+.It Ic ~~
+Send one tilde.
+.It Ic ~?
+List these escapes.
+.El
+.Pp
+A tilde followed by any other character is dropped, and so is the
+character.
 .Pp
 .Tg logger
 .Tg syslog

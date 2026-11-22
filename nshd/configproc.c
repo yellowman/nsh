@@ -552,10 +552,12 @@ front_drop(struct front *f)
  * rollback (REVOKING): system names each session that would lose a
  * permission, with those it would have, and config lowers its own to
  * them, so none goes on with permissions its class may no longer have;
- * one it gains it has once it connects again. A session that would lose
- * its login, or whose permissions are not in yet, ends: its frontend's
- * pipe is closed, so nothing more reaches it, and a commit it began runs
- * on. No session is taken until the change is done
+ * one it gains it has once it connects again. A session watching its
+ * permissions is told the lowered ones, revoking any console it holds.
+ * A session that would lose its login, or whose permissions are not in
+ * yet, ends: its frontend's pipe is closed, so nothing more reaches it,
+ * and a commit it began runs on. No session is taken until the change
+ * is done
  */
 static void
 front_revoke(struct nshd_revoking *rv)
@@ -570,6 +572,15 @@ front_revoke(struct nshd_revoking *rv)
 			log_info("session %u: its permissions lowered as login "
 			    "users or classes change", sp->id);
 			sp->perms &= rv->perms[i];
+			/*
+			 * nsh ends its console on this notice. Future
+			 * option: revoke(2) the VM's tty. vmd holds only the
+			 * master, so it survives, but vmctl console would end
+			 * too.
+			 */
+			if (sp->watch & NSHD_WATCH_PERMS)
+				config_notice_to(sp->id, NSHD_NOTICE_PERMS,
+				    sp->uid, sp->perms, NULL, 0);
 		} else if ((f = front_find(rv->sessions[i])) != NULL) {
 			log_info("session %u ends: it would lose its login as "
 			    "login users or classes change", f->session);
@@ -1729,7 +1740,8 @@ config_op(uint32_t session, struct nshd_sysop *so)
 /*
  * What the session watches, from now on. system follows each log it
  * adds, or refuses to, before the watch is answered; each it drops is
- * stopped
+ * stopped. A session watching its permissions gets them now, and again
+ * when front_revoke() lowers them
  */
 static void
 config_watch(uint32_t session, struct nshd_watch *w)
@@ -1777,6 +1789,10 @@ config_watch(uint32_t session, struct nshd_watch *w)
 		}
 	}
 	sp->watch = w->what;
+	/* send its current permissions */
+	if (w->what & NSHD_WATCH_PERMS)
+		config_notice_to(session, NSHD_NOTICE_PERMS, sp->uid, sp->perms,
+		    NULL, 0);
 	if (sp->starting == 0)
 		config_answer(session, sp->watchr, NULL);
 }

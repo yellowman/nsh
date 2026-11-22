@@ -1402,6 +1402,7 @@ static struct facts_field vm_fields[] = {
 	[VM_OWNER] =	{ "owner",	FACT_STRING },
 	[VM_GID] =	{ "gid",	FACT_U64 },
 	[VM_GROUP] =	{ "group",	FACT_STRING },
+	[VM_TTY] =	{ "tty",	FACT_STRING },
 };
 struct facts_kind kind_vm = { "vm", vm_fields, VM_NFIELDS };
 
