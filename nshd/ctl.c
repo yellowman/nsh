@@ -920,9 +920,9 @@ none:
 int
 ctl_guest(const char *name)
 {
-	const char *mode;
+	char mode[16];
 
-	if (strcmp(name, "vmd") != 0 || (mode = kf_vmguest()) == NULL)
+	if (strcmp(name, "vmd") != 0 || !kf_vmguest(mode, sizeof(mode)))
 		return 0;
 	printf("%% vmd: this machine is a VM guest (machdep.vmmode is %s), "
 	    "and OpenBSD does not support VMs inside a VM\n", mode);

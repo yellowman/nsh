@@ -77,7 +77,7 @@ int		 kf_media(int, char *, uint64_t *, uint64_t **, size_t *);
 int		 kf_cloner(char *, size_t);
 int		 kf_rtable(int);
 int		 kf_dhcpleased(void);
-const char	*kf_vmguest(void);
+int		 kf_vmguest(char *, size_t);
 int		 kf_vmd(char *);
 int		 kf_vmdport(char *, char *, size_t);
 int		 kf_vmdother(void);

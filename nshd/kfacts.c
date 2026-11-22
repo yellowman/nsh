@@ -513,20 +513,15 @@ kf_vmdother(void)
 	return other;
 }
 
-/*
- * Is this machine a VM guest, as machdep.vmmode says (vm_guest())? The
- * kernel's word if so, such as "guest" or "SEV", else NULL
- */
-const char *
-kf_vmguest(void)
+/* is this a VM guest (vm_guest())? machdep.vmmode's word into mode */
+int
+kf_vmguest(char *mode, size_t len)
 {
-	static char mode[sizeof(kf->vmmode)];
-
 	if (kf != NULL)
-		strlcpy(mode, kf->vmmode, sizeof(mode));
+		strlcpy(mode, kf->vmmode, len);
 	else
-		vmmode(mode, sizeof(mode));
-	return vm_guest(mode) ? mode : NULL;
+		vmmode(mode, len);
+	return vm_guest(mode);
 }
 
 /*
