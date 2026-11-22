@@ -255,6 +255,8 @@ int	args_check(const struct argcmd *, int, const struct facts_template *,
 ssize_t	args_record(const struct argcmd *, const struct argvals *, void *,
 	    size_t);
 void	args_string(const struct facts_value *, char *, size_t);
+int	args_ifname(const struct argcmd *, const struct facts_value *,
+	    int (*)(char *), char *, size_t);
 struct sockaddr_storage;
 int	args_sockaddr(const struct facts_value *, int,
 	    struct sockaddr_storage *);

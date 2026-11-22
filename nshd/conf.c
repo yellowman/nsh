@@ -52,6 +52,7 @@
 #include "bridge.h"
 #include "ctl.h"
 #include "sysctl.h"
+#include "kfacts.h"
 
 #define IPSIZ  256	/*
 			 * max theoretical size of ipv4 or ipv6
@@ -258,6 +259,9 @@ conf(FILE *output)
 {
 	size_t i;
 
+	/* note vmd's taps, which interfaces and bridges skip */
+	if (kf_hold() == -1)
+		return -1;
 	for (i = 0; i < nitems(confrows); i++) {
 		switch (confrows[i].kind) {
 		case CONF_SEP:
@@ -274,6 +278,7 @@ conf(FILE *output)
 			break;
 		}
 	}
+	kf_unhold();
 
 	return 0;
 }
@@ -815,6 +820,9 @@ conf_interfaces(FILE *output, char *only, int exact_match)
 		}
 		if (!only && islateif(ifnp->if_name))
 			/* interface prefixes to exclude on generic run */
+			continue;
+		/* vmd configures a VM's tap */
+		if (kf_vmd(ifnp->if_name))
 			continue;
 
 		strlcpy(ifr.ifr_name, ifnp->if_name, sizeof(ifr.ifr_name));

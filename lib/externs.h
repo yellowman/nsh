@@ -440,6 +440,10 @@ int bridge_list(int, char *, char *, char *, int, int);
 int bridge_member_search(int, char *);
 int brport_list(char *);
 int brport_one(char *);
+int brline_member(int, const char *, char *);
+int bridge_held(char *, char *, size_t);
+int bridge_port(int, char *, int (*)(void *, char *), void *, char *,
+    size_t);
 int set_ifflag(int, char *, short);
 int is_bridge(int, char *);
 int bridge_learns(int, char *);
@@ -760,6 +764,7 @@ struct script {
 		int keep;
 	} clears[MAXCLEARS];		/* daemon rules to empty or remove */
 	int nclears;
+	int skipped;			/* changes left out for vmd's taps */
 };
 /*
  * An edit. Each record is this header followed by len bytes: for a

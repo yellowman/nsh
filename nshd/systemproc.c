@@ -1419,12 +1419,15 @@ system_snapshot(uint32_t id, int facts)
 		log_warn("%s: open_memstream", __func__);
 		r.status = -1;
 	} else {
-		conf(f);
+		r.status = conf(f);
 		printed(NULL);
 		if (fclose(f) == EOF) {
 			log_warn("%s: fclose", __func__);
 			r.status = -1;
-		} else if (imsg_text(links[CONFIG].iev, IMSG_SYS_TEXT, id, buf,
+		} else if (r.status == -1)
+			log_warnx("%s: vmd's taps unknown, no running "
+			    "configuration", __func__);
+		else if (imsg_text(links[CONFIG].iev, IMSG_SYS_TEXT, id, buf,
 		    len) == -1)
 			fatal("%s", __func__);
 	}
@@ -3126,6 +3129,7 @@ system_running(size_t *len)
 {
 	FILE	*f;
 	char	*buf = NULL;
+	int	 r;
 
 	*len = 0;
 	if ((f = open_memstream(&buf, len)) == NULL) {
@@ -3133,11 +3137,14 @@ system_running(size_t *len)
 		    strerror(errno));
 		return (NULL);
 	}
-	conf(f);
+	r = conf(f);
 	printed(NULL);
 	if (fclose(f) == EOF) {
 		printf("%% nshd: the running configuration: %s\n",
 		    strerror(errno));
+		r = -1;
+	}
+	if (r == -1) {
 		free(buf);
 		return (NULL);
 	}
@@ -3153,6 +3160,7 @@ child_running(size_t *len)
 {
 	FILE	*f;
 	char	*buf = NULL;
+	int	 r;
 
 	*len = 0;
 	if ((f = open_memstream(&buf, len)) == NULL) {
@@ -3160,10 +3168,13 @@ child_running(size_t *len)
 		    strerror(errno));
 		return (NULL);
 	}
-	conf(f);
+	r = conf(f);
 	if (fclose(f) == EOF) {
 		printf("%% nshd: the running configuration: %s\n",
 		    strerror(errno));
+		r = -1;
+	}
+	if (r == -1) {
 		free(buf);
 		return (NULL);
 	}
@@ -3242,8 +3253,9 @@ system_verify(char *want, size_t wantlen, int failed, int boot)
 /*
  * In an undo's or a rollback's job: make the running configuration read
  * as was's text again, by the script the parser makes from what runs.
- * Whether it does, as the parser reads it, decides, not how the script
- * went: 0 if so, 1 if not, or -1 after saying why it could not say
+ * Whether it does, as the parser reads it, decides, and a line left out
+ * for vmd's taps: 0 if undone, 1 if not, or -1 after saying why it
+ * could not say
  */
 static int
 system_undo(char *was, size_t waslen)
@@ -3282,8 +3294,9 @@ system_undo(char *was, size_t waslen)
 	sc.edits = ans + sizeof(a);
 	sc.elen = alen - sizeof(a);
 	system_clears(&a, &sc);
-	/* script_run() checks the edits before any runs */
-	script_run(&sc);
+	/* script_run() checks the edits, and vmd's taps, before any runs */
+	if (script_run(&sc) == -1)
+		goto done;
 	free(now);
 	if ((now = child_running(&len)) == NULL)
 		goto done;
@@ -3293,6 +3306,12 @@ system_undo(char *was, size_t waslen)
 	t[2] = NULL;
 	p.len[2] = 0;
 	r = parser_call(&p, t, 0, NULL, NULL);
+	/* what runs hides vmd's taps, so a change left out may not show */
+	if (r == 0 && sc.skipped > 0) {
+		printf("%% Not undone: %d change%s left out for vmd's taps\n",
+		    sc.skipped, sc.skipped == 1 ? "" : "s");
+		r = 1;
+	}
  done:
 	free(ans);
 	free(now);

@@ -908,6 +908,30 @@ args_string(const struct facts_value *v, char *buf, size_t len)
 }
 
 /*
+ * The first interface c's values v name, a word of IFNAMSIZ - 1 bytes at
+ * most, for which is() is true, into name; 1 if found, else 0
+ */
+int
+args_ifname(const struct argcmd *c, const struct facts_value *v,
+    int (*is)(char *), char *name, size_t len)
+{
+	const struct arg	*a;
+	size_t			 i, j, n = 0;
+
+	for (i = 0; i < args_n(c); i++) {
+		a = &c->args[i];
+		for (j = 0; j < arg_vals(a) && n < ARGS_MAX; j++, n++)
+			if (a->type == ARG_WORD && a->max == IFNAMSIZ - 1 &&
+			    v[n].type == FACT_STRING) {
+				args_string(&v[n], name, len);
+				if (is(name))
+					return 1;
+			}
+	}
+	return 0;
+}
+
+/*
  * Fill ss from address value v (IPv4 or IPv6) and port. Returns the
  * address family, or AF_UNSPEC if v is not such an address.
  */

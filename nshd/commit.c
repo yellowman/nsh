@@ -21,8 +21,8 @@
  * Problems (commit_problems(), check())
  *	What can be found before anything runs: an interface that is
  *	not there, an id or an address twice, rules their test refuses,
- *	vmd's rules on a VM guest. A candidate with a problem is not
- *	committed.
+ *	vmd on a VM guest, a line naming a vmd tap. A candidate with a
+ *	problem is not committed.
  *
  * The script (script_make(), removals(), additions())
  *	Made from two configuration trees alone. It removes lines in the
@@ -140,8 +140,21 @@ static int edits_line(FILE *, int, char *, int *, int *, char *);
 static int edits_check(char *, size_t);
 static int edit_typed(const struct argcmd *, struct edit *, char *, int,
     int, char *, int *);
-static int edits_apply(char *, size_t);
+static int edits_apply(char *, size_t, int *);
+static int edit_held(const struct argcmd *, int,
+    const struct facts_value *, void *);
+static int edit_head(const struct argcmd *, int,
+    const struct facts_value *, void *);
+static int edit_vmd(const struct argcmd *, struct edit *, char *, int,
+    char *, int *);
+static int edit_tap(const struct argcmd *, int,
+    const struct facts_value *, void *);
+static int edit_ports(const struct argcmd *);
+static int edit_split(const struct argcmd *, int,
+    const struct facts_value *, void *);
+static int tapname(char *);
 static int check_if(struct cnode *, char *, char *, struct claims *);
+static int check_brline(char *, char *);
 static int check_ports(struct cnode *, char *, char *, char *,
     struct claims *);
 static int check_ids(struct cnode *, char *, char *, struct claims *);
@@ -397,15 +410,29 @@ static int
 check(struct cnode *was, struct cnode *want)
 {
 	struct claims c = { NULL, 0 };
-	char *s, name[IFNAMSIZ];
+	char *s, name[IFNAMSIZ], tap[IFNAMSIZ];
 	size_t i;
 	int bad = 0;
 
 	bad += check_rules(was, want, NULL);
+	/* a switch removed takes its ports, vmd's too, with it */
+	for (i = 0; (s = conftree_stmt(was, i)) != NULL; i++) {
+		if (!ifblock(s, name, sizeof(name)) || conftree_has(want, s) ||
+		    !kf_vmdport(name, tap, sizeof(tap)))
+			continue;
+		if (tap[0] != '\0')
+			bad += problem("no %s: port %s is in use by vmd", s,
+			    tap);
+		else
+			bad += problem("no %s: its ports are unknown", s);
+	}
 	for (i = 0; (s = conftree_stmt(want, i)) != NULL; i++)
-		if (ifblock(s, name, sizeof(name)))
-			bad += check_if(want, s, name, &c);
-		else if (strncmp(s, "rtable ", 7) == 0)
+		if (ifblock(s, name, sizeof(name))) {
+			if (kf_vmd(name))
+				bad += problem("%s: in use by vmd for a VM", s);
+			else
+				bad += check_if(want, s, name, &c);
+		} else if (strncmp(s, "rtable ", 7) == 0)
 			bad += check_rtable(want, s) + check_rules(was, want, s);
 	for (i = 0; i < c.n; i++)
 		free(c.v[i].what);
@@ -431,6 +458,8 @@ check_if(struct cnode *want, char *block, char *name, struct claims *c)
 		if (i == nitems(ifrefs)) {
 			if (brport_list(l) || brport_one(l))
 				bad += check_ports(want, block, name, l, c);
+			else
+				bad += check_brline(block, l);
 			continue;
 		}
 		/* the interfaces it names */
@@ -439,6 +468,11 @@ check_if(struct cnode *want, char *block, char *name, struct claims *c)
 		    word = strtok_r(NULL, " ", &last), w++) {
 			if (ifrefs[i].word != 0 && w != ifrefs[i].word)
 				continue;
+			if (kf_vmd(word)) {
+				bad += problem("%s: %s %s is in use by vmd",
+				    block, ifrefs[i].name, word);
+				continue;
+			}
 			if (!ifthere(want, word))
 				bad += problem("%s: %s %s is no interface",
 				    block, ifrefs[i].name, word);
@@ -470,6 +504,26 @@ check_if(struct cnode *want, char *block, char *name, struct claims *c)
 	return bad + check_ids(want, block, name, c);
 }
 
+/* Refuse l, a bridge's static address or rule for a vmd tap */
+static int
+check_brline(char *block, char *l)
+{
+	char ifs[IFNAMSIZ];
+	int rule;
+
+	if (strncmp(l, "static ", 7) == 0)
+		rule = 0;
+	else if (strncmp(l, "rule ", 5) == 0)
+		rule = 1;
+	else
+		return 0;
+	if (brline_member(rule, l + (rule ? 5 : 7), ifs) == -1 ||
+	    !kf_vmd(ifs))
+		return 0;
+	return problem("%s: %s for %s, which is in use by vmd", block,
+	    rule ? "rule" : "static address", ifs);
+}
+
 /* A bridge's line, l, that names its ports */
 static int
 check_ports(struct cnode *want, char *block, char *name, char *l,
@@ -486,6 +540,11 @@ check_ports(struct cnode *want, char *block, char *name, char *l,
 	strlcpy(buf, l + strlen(list), sizeof(buf));
 	for (word = strtok_r(buf, " ", &last); word != NULL;
 	    word = brport_one(l) ? NULL : strtok_r(NULL, " ", &last)) {
+		if (kf_vmd(word)) {
+			bad += problem("%s: %s %s is in use by vmd", block,
+			    list, word);
+			continue;
+		}
 		if (!ifthere(want, word))
 			bad += problem("%s: %s %s is no interface", block,
 			    list, word);
@@ -763,22 +822,28 @@ script_make(struct cnode *from, struct cnode *to, struct script *s, int skip)
 }
 
 /*
- * Run s's edits: -1 if they could not run and none did, after saying
- * why; 1 if one failed or rules could not be cleared; else 0
+ * Run s's edits, leaving out those that change vmd's taps (skipped): -1
+ * if none ran, after saying why; 1 if one failed or was left out, or
+ * rules could not be cleared; else 0
  */
 int
 script_run(struct script *s)
 {
 	int i, failed, cleared = 0;
 
+	s->skipped = 0;
 	if (edits_check(s->edits, s->elen) == -1)
+		return -1;
+	/* vmd's taps as they are now; unknown, nothing runs */
+	if (kf_hold() == -1)
 		return -1;
 	/* empty rules before the script starts a daemon on them */
 	for (i = 0; i < s->nclears; i++)
 		if (s->clears[i].keep && ctl_rules_clear(s->clears[i].name,
 		    s->clears[i].rtable, 1) == -1)
 			cleared = -1;
-	failed = edits_apply(s->edits, s->elen);
+	failed = edits_apply(s->edits, s->elen, &s->skipped);
+	kf_unhold();
 	/* remove rules once the script has stopped the daemon */
 	for (i = 0; i < s->nclears; i++)
 		if (!s->clears[i].keep && ctl_rules_clear(s->clears[i].name,
@@ -1113,12 +1178,14 @@ edit_values(const struct argcmd *c, const struct edit *e, char *p,
 
 /*
  * where edit_ran() runs a script's edit: its row of ctx, on name, in the
- * routing table of the block it is in, *table
+ * routing table of the block it is in, *table; and the ports
+ * edit_split() left out
  */
 struct edit_on {
 	int	 ctx, row;
 	char	*name;
 	int	*table;
+	int	 out;
 };
 
 static int
@@ -1317,20 +1384,156 @@ edits_admin(struct script *s)
 	return r;
 }
 
+/* edit_values()'s run: a tap vmd holds among the interfaces v names */
+static int
+edit_held(const struct argcmd *c, int set, const struct facts_value *v,
+    void *arg)
+{
+	return args_ifname(c, v, kf_vmd, arg, IFNAMSIZ);
+}
+
+/* edit_values()'s run: the interface a block's head names */
+static int
+edit_head(const struct argcmd *c, int set, const struct facts_value *v,
+    void *arg)
+{
+	args_string(&v[0], arg, IFNAMSIZ);
+	return 0;
+}
+
+/* edit_values()'s run: a tap's name among the interfaces v names */
+static int
+edit_tap(const struct argcmd *c, int set, const struct facts_value *v,
+    void *arg)
+{
+	return args_ifname(c, v, tapname, arg, IFNAMSIZ);
+}
+
+/* Is name a tap(4)'s, which vmd may hold? */
+static int
+tapname(char *name)
+{
+	return strncmp(name, "tap", 3) == 0 && name[3] != '\0' &&
+	    strspn(name + 3, "0123456789") == strlen(name + 3);
+}
+
+/* Is c a list of ports, each a change of its own (member, trunkport)? */
+static int
+edit_ports(const struct argcmd *c)
+{
+	return args_n(c) == 1 && c->args[0].type == ARG_WORD &&
+	    c->args[0].max == IFNAMSIZ - 1 && c->args[0].many > 1;
+}
+
+/*
+ * edit_values()'s run for a list of ports: edit_ran()'s, without the
+ * ports vmd holds, each said and counted in on->out
+ */
+static int
+edit_split(const struct argcmd *c, int set, const struct facts_value *v,
+    void *arg)
+{
+	struct edit_on		*on = arg;
+	struct facts_value	 w[ARGS_MAX];
+	char			 port[IFNAMSIZ];
+	int			 i, n = 0;
+
+	memset(w, 0, sizeof(w));
+	for (i = 0; i < c->args[0].many && i < ARGS_MAX &&
+	    v[i].type != FACT_NONE; i++) {
+		args_string(&v[i], port, sizeof(port));
+		if (!kf_vmd(port)) {
+			w[n++] = v[i];
+			continue;
+		}
+		printf("%% %s: %s%s: %s is in use by vmd; left out\n",
+		    on->name, set ? "" : "no ", c->name, port);
+		on->out++;
+	}
+	if (n == 0)
+		return 0;
+	return conf_run_values(on->ctx, on->row, set, w, on->name,
+	    *on->table);
+}
+
+/*
+ * Leave out edit e, c of ctx in name's block, if it changes a tap vmd
+ * holds, a head with its block (*held), or if what vmd holds cannot be
+ * read again: 1 after saying so, else 0. A VM may take a tap as the
+ * script runs, so vmd's taps are read again for each edit a tap is in.
+ * A list of ports loses only vmd's (edit_split())
+ */
+static int
+edit_vmd(const struct argcmd *c, struct edit *e, char *p, int ctx,
+    char *name, int *held)
+{
+	char tap[IFNAMSIZ], sw[IFNAMSIZ] = "";
+	int head = ctx == CTX_TOP && (c->flags & (CF_IF | CF_BRIDGE));
+	int tapblock;
+
+	if (head && edit_values(c, e, p, edit_head, sw) != 0)
+		sw[0] = '\0';
+	tapblock = ctx != CTX_TOP && tapname(name);
+	if ((tapblock || (head && e->no) ||
+	    edit_values(c, e, p, edit_tap, tap) == 1) && kf_hold() == -1) {
+		/* a head goes with its block, a tap's line with the rest */
+		if (tapblock || (head && !e->no))
+			*held = 1;
+		printf("%% %s%s%s%s%s%s: left out\n",
+		    ctx == CTX_TOP ? "" : name, ctx == CTX_TOP ? "" : ": ",
+		    e->no ? "no " : "", c->name, head ? " " : "", sw);
+		return 1;
+	}
+	/* the rest of a tap's block, once vmd holds the tap */
+	if (tapblock && kf_vmd(name)) {
+		*held = 1;
+		printf("%% interface %s: in use by vmd; left out\n", name);
+		return 1;
+	}
+	if (!edit_ports(c) && edit_values(c, e, p, edit_held, tap) == 1) {
+		if (head) {
+			*held = !e->no;
+			printf("%% %s%s %s: in use by vmd; left out\n",
+			    e->no ? "no " : "", c->name, tap);
+		} else
+			printf("%% %s%s%s%s: %s is in use by vmd; left out\n",
+			    ctx == CTX_TOP ? "" : name,
+			    ctx == CTX_TOP ? "" : ": ", e->no ? "no " : "",
+			    c->name, tap);
+		return 1;
+	}
+	/* a switch destroyed takes its ports with it */
+	if (head && e->no && sw[0] != '\0' &&
+	    bridge_held(sw, tap, sizeof(tap))) {
+		if (tap[0] != '\0')
+			printf("%% no %s %s: port %s is in use by vmd; "
+			    "left out\n", c->name, sw, tap);
+		else
+			printf("%% no %s %s: its ports are unknown; left out\n",
+			    c->name, sw);
+		return 1;
+	}
+	return 0;
+}
+
 /*
  * Run buf's len bytes of edits (edits_check()): run the command at the
  * place each record names, with its words, write a daemon's rules, or
- * do a daemon action. 1 if one failed, else 0
+ * do a daemon action, leaving out what changes vmd's taps (*skipped).
+ * 1 if one failed or was left out, else 0
  */
 static int
-edits_apply(char *buf, size_t len)
+edits_apply(char *buf, size_t len, int *skipped)
 {
+	const struct argcmd *c;
 	struct argcmd cmd;
+	struct edit_on on;
 	struct edit e;
 	char *p, name[IFNAMSIZ] = "";
 	size_t off;
-	int ctx, table = 0, failed = 0, r = 0;
+	int ctx, table = 0, failed = 0, held = 0, r = 0;
 
+	*skipped = 0;
 	/*
 	 * lines run in table 0, as at boot, whatever the session's table,
 	 * and an rtable block's lines in the block's table (edit_ran())
@@ -1344,11 +1547,30 @@ edits_apply(char *buf, size_t len)
 		case EDIT_BRIDGE:
 			ctx = e.kind == EDIT_TOP ? CTX_TOP : e.kind == EDIT_IF ?
 			    CTX_IF : CTX_BRIDGE;
-			r = edit_typed(conf_cmd(ctx, e.row, &cmd), &e, p, ctx,
-			    1, name, &table);
+			c = conf_cmd(ctx, e.row, &cmd);
+			r = 0;
+			if (held)
+				break;
+			if (edit_vmd(c, &e, p, ctx, name, &held)) {
+				(*skipped)++;
+				break;
+			}
+			if (!edit_ports(c)) {
+				r = edit_typed(c, &e, p, ctx, 1, name, &table);
+				break;
+			}
+			/* each port a change of its own: vmd's are left out */
+			memset(&on, 0, sizeof(on));
+			on.ctx = ctx;
+			on.row = e.row;
+			on.name = name;
+			on.table = &table;
+			r = edit_values(c, &e, p, edit_split, &on);
+			*skipped += on.out;
 			break;
 		case EDIT_END:
 			table = 0;
+			held = 0;
 			r = 0;
 			break;
 		case EDIT_RULES:
@@ -1361,7 +1583,7 @@ edits_apply(char *buf, size_t len)
 		if (r == -1)
 			failed = 1;
 	}
-	return failed;
+	return failed || *skipped > 0;
 }
 
 /*
@@ -2117,7 +2339,12 @@ saved_write(void)
 		unlink(tmp);
 		return 0;
 	}
-	conf(f);
+	if (conf(f) == -1) {
+		printf("%% Unable to save configuration\n");
+		fclose(f);
+		unlink(tmp);
+		return 0;
+	}
 	ok = fflush(f) != EOF && fsync(fd) == 0;
 	if (fclose(f) == EOF)
 		ok = 0;
@@ -2222,7 +2449,7 @@ saved_diff(int hide)
 	char *saved, *now = NULL;
 	size_t slen, nlen = 0;
 	FILE *f;
-	int r = -1;
+	int r = -1, ok;
 
 	if ((saved = saved_read(&slen)) == NULL)
 		return -1;
@@ -2231,10 +2458,10 @@ saved_diff(int hide)
 		free(saved);
 		return -1;
 	}
-	conf(f);
+	ok = conf(f) == 0;
 	if (fclose(f) == EOF)
 		printf("%% saved_diff: %s\n", strerror(errno));
-	else
+	else if (ok)
 		r = parser_diff(saved, slen, now, nlen,
 		    "--- startup-config\n+++ running-config\n", hide);
 	free(saved);

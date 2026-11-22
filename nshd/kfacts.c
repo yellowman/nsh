@@ -15,15 +15,11 @@
  */
 
 /*
- * What configure private reads of the kernel. Each is read here from the
- * kernel or, in nshd's config, from the facts of system's last snapshot
- * (kfacts_set()). Its handlers were checked to make these reads and no
- * other: an interface's index, flags, type and capabilities, whether it
- * is 802.11, the link-level address it came with, its link-local
- * address, its media and the media its driver lists; the cloners, the
- * routing tables that exist, whether dhcpleased answers, and the word
- * machdep.vmmode has. kfacts_scan() reads all of them, for system to
- * send.
+ * What configure private reads of the kernel: from the kernel, or in
+ * nshd's config from system's last snapshot (kfacts_set()). Its
+ * handlers read only these: interfaces, cloners, routing tables,
+ * dhcpleased, machdep.vmmode and the taps vmd holds. kfacts_scan()
+ * reads them all, for system to send.
  */
 
 #include <sys/types.h>
@@ -31,6 +27,8 @@
 #include <sys/ioctl.h>
 #include <sys/sockio.h>
 #include <sys/sysctl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <net/if.h>
 #include <net/if_dl.h>
 #include <net/if_media.h>
@@ -42,6 +40,7 @@
 #include <net80211/ieee80211_ioctl.h>
 #include <errno.h>
 #include <ifaddrs.h>
+#include <pwd.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,7 +52,14 @@
 #include "facts.h"
 #include "kfacts.h"
 
+/* char devices vmd holds open, by number (vmd_held()) */
+struct vmdheld {
+	dev_t	*devs;
+	size_t	 n;
+};
+
 static struct kfacts *kf;	/* snapshot facts, or NULL to read the kernel */
+static struct vmdheld held;	/* read by kf_hold(), for conf() */
 
 static struct kif *kif(char *);
 static int k_media(int, char *, uint64_t *, uint64_t **, size_t *);
@@ -62,6 +68,9 @@ static int scan_if(int, struct kif *, struct ifaddrs *);
 static int scan_cloners(int, struct kfacts *);
 static int scan_groups(int, struct kfacts *);
 static int k_names(int, StringList *);
+static int vmd_held(struct vmdheld *);
+static int vmd_holds(const struct vmdheld *, const char *);
+static int held_dev(void *, char *);
 
 void
 kfacts_set(struct kfacts *k)
@@ -355,6 +364,141 @@ kf_dhcpleased(void)
 	return dhcpleased_is_running();
 }
 
+/* is name a tap vmd holds open for a VM (kf_hold())? */
+int
+kf_vmd(char *name)
+{
+	struct kif *ki;
+
+	if (kf != NULL)
+		return (ki = kif(name)) != NULL && ki->vmd;
+	return vmd_holds(&held, name);
+}
+
+/*
+ * Does switch sw have a port vmd holds? 1 if so, its name in tap, len
+ * bytes, or "" if its ports were not read; else 0
+ */
+int
+kf_vmdport(char *sw, char *tap, size_t len)
+{
+	struct kif *ki;
+
+	if (kf == NULL)
+		return bridge_held(sw, tap, len);
+	tap[0] = '\0';
+	if ((ki = kif(sw)) == NULL)
+		return 0;
+	strlcpy(tap, ki->vmdport, len);
+	return ki->vmdport[0] != '\0' || ki->noports;
+}
+
+/* note vmd's devices for kf_vmd(); -1 after printing why */
+int
+kf_hold(void)
+{
+	kf_unhold();
+	if (vmd_held(&held) == -1) {
+		printf("%% vmd's taps: kern.file: %s\n", strerror(errno));
+		return -1;
+	}
+	return 0;
+}
+
+void
+kf_unhold(void)
+{
+	free(held.devs);
+	held.devs = NULL;
+	held.n = 0;
+}
+
+/* fill h with char devices _vmd or root's vmd holds; -1 with errno set */
+static int
+vmd_held(struct vmdheld *h)
+{
+	int mib[6] = { CTL_KERN, KERN_FILE, KERN_FILE_BYPID, -1,
+	    sizeof(struct kinfo_file), 0 };
+	struct kinfo_file *fp;
+	struct passwd *pw;
+	dev_t *d;
+	size_t len, i, j, cnt;
+	uid_t uid;
+	int saved;
+
+	h->devs = NULL;
+	h->n = 0;
+	uid = (pw = getpwnam("_vmd")) != NULL ? pw->pw_uid : (uid_t)-1;
+	for (;;) {
+		if (sysctl(mib, 6, NULL, &len, NULL, 0) == -1)
+			return -1;
+		/* room for any opened since */
+		len += 64 * sizeof(*fp);
+		mib[5] = len / sizeof(*fp);
+		if ((fp = malloc(len)) == NULL)
+			return -1;
+		if (sysctl(mib, 6, fp, &len, NULL, 0) == 0)
+			break;
+		saved = errno;
+		free(fp);
+		if ((errno = saved) != ENOMEM)
+			return -1;
+	}
+	cnt = len / sizeof(*fp);
+	for (i = 0; i < cnt; i++) {
+		if (fp[i].fd_fd < 0 || fp[i].f_type != DTYPE_VNODE ||
+		    !S_ISCHR(fp[i].va_mode) || (fp[i].p_uid != uid &&
+		    (fp[i].p_uid != 0 || strncmp(fp[i].p_comm, "vmd",
+		    sizeof(fp[i].p_comm)) != 0)))
+			continue;
+		for (j = 0; j < h->n && h->devs[j] != fp[i].va_rdev; j++)
+			;
+		if (j < h->n)
+			continue;
+		if ((d = reallocarray(h->devs, h->n + 1,
+		    sizeof(*h->devs))) == NULL) {
+			saved = errno;
+			free(fp);
+			free(h->devs);
+			h->devs = NULL;
+			h->n = 0;
+			errno = saved;
+			return -1;
+		}
+		h->devs = d;
+		h->devs[h->n++] = fp[i].va_rdev;
+	}
+	free(fp);
+	return 0;
+}
+
+/* is name a tap (tapN) whose /dev/name is a device in h? */
+static int
+vmd_holds(const struct vmdheld *h, const char *name)
+{
+	char path[sizeof("/dev/") + IFNAMSIZ];
+	struct stat st;
+	size_t i;
+
+	if (strncmp(name, "tap", 3) != 0 || name[3] == '\0' ||
+	    strspn(name + 3, "0123456789") != strlen(name + 3) ||
+	    snprintf(path, sizeof(path), "/dev/%s", name) >=
+	    (int)sizeof(path) || stat(path, &st) == -1 ||
+	    !S_ISCHR(st.st_mode))
+		return 0;
+	for (i = 0; i < h->n; i++)
+		if (h->devs[i] == st.st_rdev)
+			return 1;
+	return 0;
+}
+
+/* bridge_port()'s test: does vmd hold port (h, a struct vmdheld)? */
+static int
+held_dev(void *h, char *port)
+{
+	return vmd_holds(h, port);
+}
+
 /*
  * Is this machine a VM guest, as machdep.vmmode says (vm_guest())? The
  * kernel's word if so, such as "guest" or "SEV", else NULL
@@ -478,6 +622,8 @@ kfacts_scan(void)
 	struct if_nameindex *ifn = NULL, *p;
 	struct ifaddrs *ifap = NULL;
 	struct kfacts *k;
+	struct kif *ki;
+	struct vmdheld h;
 	size_t n;
 	int i, s, saved;
 
@@ -504,6 +650,17 @@ kfacts_scan(void)
 		k->rtables[i] = k_rtable(i);
 	k->dhcpleased = dhcpleased_is_running();
 	vmmode(k->vmmode, sizeof(k->vmmode));
+	/* a snapshot needs what vmd holds, and the switches it is in */
+	if (vmd_held(&h) == -1)
+		goto fail;
+	for (n = 0; n < k->nifs; n++) {
+		ki = &k->ifs[n];
+		ki->vmd = vmd_holds(&h, ki->name);
+		if (ki->type == IFT_BRIDGE && bridge_port(s, ki->name,
+		    held_dev, &h, ki->vmdport, sizeof(ki->vmdport)) == -1)
+			ki->noports = 1;
+	}
+	free(h.devs);
 	freeifaddrs(ifap);
 	if_freenameindex(ifn);
 	close(s);
@@ -673,11 +830,15 @@ static const struct facts_field kiffields[] = {
 	{ "linklocal",	FACT_ADDRESS },
 	{ "media",	FACT_U64 },
 	{ "hardmtu",	FACT_U64 },
+	{ "vmd",	FACT_U64 },
+	{ "vmdport",	FACT_STRING },
+	{ "noports",	FACT_U64 },
 };
 static const struct facts_kind kind_if = { "kinterface", kiffields,
 	nitems(kiffields) };
 enum { KIF_NAME, KIF_INDEX, KIF_FLAGS, KIF_TYPE, KIF_CAPS, KIF_WIFI,
-	KIF_LLADDR, KIF_LL6, KIF_MEDIA, KIF_HARDMTU };
+	KIF_LLADDR, KIF_LL6, KIF_MEDIA, KIF_HARDMTU, KIF_VMD, KIF_VMDPORT,
+	KIF_NOPORTS };
 
 static const struct facts_field kmfields[] = {
 	{ "interface",	FACT_STRING },
@@ -734,6 +895,12 @@ kfacts_emit(struct facts_out *o, struct kfacts *k)
 			facts_u64(&v[KIF_MEDIA], ki->media);
 		if (ki->hardmtu != 0)
 			facts_u64(&v[KIF_HARDMTU], ki->hardmtu);
+		if (ki->vmd)
+			facts_u64(&v[KIF_VMD], 1);
+		if (ki->vmdport[0] != '\0')
+			facts_string(&v[KIF_VMDPORT], ki->vmdport);
+		if (ki->noports)
+			facts_u64(&v[KIF_NOPORTS], 1);
 		if (facts_record(o, &kind_if, v) == -1)
 			return -1;
 		for (j = 0; j < ki->nmedias; j++) {
@@ -843,6 +1010,13 @@ kfacts_record(void *arg, const struct facts_template *t,
 			ki->media = f->v.u;
 		if ((f = facts_get(v, map, KIF_HARDMTU, FACT_U64)) != NULL)
 			ki->hardmtu = f->v.u;
+		if ((f = facts_get(v, map, KIF_VMD, FACT_U64)) != NULL)
+			ki->vmd = f->v.u != 0;
+		if ((f = facts_get(v, map, KIF_VMDPORT, FACT_STRING)) !=
+		    NULL && kf_str(f, ki->vmdport, sizeof(ki->vmdport)) == -1)
+			goto bad;
+		if ((f = facts_get(v, map, KIF_NOPORTS, FACT_U64)) != NULL)
+			ki->noports = f->v.u != 0;
 	} else if (strcmp(t->kind, kind_media.name) == 0) {
 		facts_bind(t, &kind_media, map);
 		if (kf_str(facts_get(v, map, 0, FACT_STRING), name,

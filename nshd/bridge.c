@@ -55,6 +55,7 @@
 #include "facts.h"
 #include "showfacts.h"
 #include "args.h"
+#include "kfacts.h"
 
 int 	bridge_ifsetflag(int, char *, char *, u_int32_t, struct cand *);
 int 	bridge_ifclrflag(int, char *, char *, u_int32_t, struct cand *);
@@ -879,6 +880,61 @@ bridge_ports(int s, char *brdg, size_t *n)
 	}
 	*n = bifc.ifbic_len / sizeof(struct ifbreq);
 	return bifc.ifbic_req;
+}
+
+/*
+ * The first of switch brdg's ports for which is(arg, port) is true, in
+ * port, len bytes: 1 if one is, 0 if none is, -1 if its ports cannot be
+ * read, after saying why
+ */
+int
+bridge_port(int s, char *brdg, int (*is)(void *, char *), void *arg,
+    char *port, size_t len)
+{
+	struct ifbreq *reqs;
+	size_t i, n;
+	int r = 0;
+
+	if ((reqs = bridge_ports(s, brdg, &n)) == NULL)
+		return -1;
+	for (i = 0; i < n && r == 0; i++)
+		if (is(arg, reqs[i].ifbr_ifsname)) {
+			strlcpy(port, reqs[i].ifbr_ifsname, len);
+			r = 1;
+		}
+	free(reqs);
+	return r;
+}
+
+/* bridge_port()'s test: does vmd hold port (kf_vmd())? */
+static int
+held_port(void *arg, char *port)
+{
+	return kf_vmd(port);
+}
+
+/*
+ * Does switch brdg have a port vmd holds (kf_vmd())? 1 if so, its name
+ * in tap, len bytes, or if its ports cannot be read, after saying why
+ */
+int
+bridge_held(char *brdg, char *tap, size_t len)
+{
+	int s, held;
+
+	tap[0] = '\0';
+	if ((s = socket(AF_INET, SOCK_DGRAM, 0)) == -1) {
+		printf("%% %s: socket: %s\n", brdg, strerror(errno));
+		return 1;
+	}
+	/* not a switch: it has no ports to take with it */
+	if (!is_bridge(s, brdg)) {
+		close(s);
+		return 0;
+	}
+	held = bridge_port(s, brdg, held_port, NULL, tap, len);
+	close(s);
+	return held != 0;
 }
 
 /*
@@ -2211,30 +2267,40 @@ brcfg_member(struct brcfg *b, const char *name)
 	return p != NULL && !(p->flags & IFBIF_SPAN) ? p : NULL;
 }
 
-/*
- * Add a static address, or with rule a rule, from its line after the
- * keyword: "00:1b:21:0a:0b:01 em2", "block in on em0"
- */
+/* Copy into ifs the member a static or rule line names; 0, or -1 if none */
+int
+brline_member(int rule, const char *text, char *ifs)
+{
+	const char *p;
+	size_t len;
+
+	if (rule) {
+		if ((p = strstr(text, " on ")) != NULL)
+			p += 4;
+	} else if ((p = strchr(text, ' ')) != NULL)
+		p++;
+	if (p == NULL || (len = strcspn(p, " ")) == 0 || len >= IFNAMSIZ)
+		return -1;
+	memset(ifs, 0, IFNAMSIZ);
+	memcpy(ifs, p, len);
+	return 0;
+}
+
+/* Add text, a static address or a rule if rule is set, to b */
 static int
 brcfg_line(struct brcfg *b, int rule, const char *text)
 {
 	struct brline **l = rule ? &b->rules : &b->statics, *v;
-	size_t *n = rule ? &b->nrules : &b->nstatics, len;
-	const char *ifs;
+	size_t *n = rule ? &b->nrules : &b->nstatics;
+	char ifs[IFNAMSIZ];
 
-	if (rule) {
-		if ((ifs = strstr(text, " on ")) != NULL)
-			ifs += 4;
-	} else if ((ifs = strchr(text, ' ')) != NULL)
-		ifs++;
-	if (ifs == NULL || (len = strcspn(ifs, " ")) == 0 || len >= IFNAMSIZ)
+	if (brline_member(rule, text, ifs) == -1)
 		return -1;
 	if ((v = reallocarray(*l, *n + 1, sizeof(**l))) == NULL)
 		return -1;
 	*l = v;
 	v += *n;
-	memset(v->ifs, 0, sizeof(v->ifs));
-	memcpy(v->ifs, ifs, len);
+	memcpy(v->ifs, ifs, sizeof(v->ifs));
 	if ((v->text = strdup(text)) == NULL)
 		return -1;
 	(*n)++;
@@ -2646,13 +2712,39 @@ brcfg_print(FILE *output, struct brcfg *b)
 		fprintf(output, " rule %s\n", b->rules[j].text);
 }
 
+/* Drop vmd's taps (kf_vmd()) from b, with their static addresses and rules */
+static void
+brcfg_novmd(struct brcfg *b)
+{
+	size_t i, n;
+
+	for (i = n = 0; i < b->nports; i++)
+		if (!kf_vmd(b->ports[i].name))
+			b->ports[n++] = b->ports[i];
+	b->nports = n;
+	for (i = n = 0; i < b->nstatics; i++)
+		if (kf_vmd(b->statics[i].ifs))
+			free(b->statics[i].text);
+		else
+			b->statics[n++] = b->statics[i];
+	b->nstatics = n;
+	for (i = n = 0; i < b->nrules; i++)
+		if (kf_vmd(b->rules[i].ifs))
+			free(b->rules[i].text);
+		else
+			b->rules[n++] = b->rules[i];
+	b->nrules = n;
+}
+
 void
 conf_brcfg(FILE *output, int ifs, char *ifname)
 {
 	struct brcfg b;
 
-	if (brcfg_kernel(ifs, ifname, &b) == 0)
+	if (brcfg_kernel(ifs, ifname, &b) == 0) {
+		brcfg_novmd(&b);
 		brcfg_print(output, &b);
+	}
 	brcfg_free(&b);
 }
 

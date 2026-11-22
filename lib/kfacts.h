@@ -40,6 +40,10 @@ struct kif {
 	int		 hardmtu;	/* SIOCGIFHARDMTU's, or 0 */
 	uint64_t	*medias;	/* and the words its driver lists */
 	size_t		 nmedias;
+	int		 vmd;		/* vmd's tap for a VM */
+	char		 vmdport[IFNAMSIZ];	/* a switch's port vmd */
+						/* holds, or "" */
+	int		 noports;	/* a switch whose ports were not read */
 };
 
 struct kfacts {
@@ -73,6 +77,10 @@ int		 kf_cloner(char *, size_t);
 int		 kf_rtable(int);
 int		 kf_dhcpleased(void);
 const char	*kf_vmguest(void);
+int		 kf_vmd(char *);
+int		 kf_vmdport(char *, char *, size_t);
+int		 kf_hold(void);
+void		 kf_unhold(void);
 
 /* the kinds of names kf_names() lists for completion */
 #define KF_IFS		0	/* the interfaces */

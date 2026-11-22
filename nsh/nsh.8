@@ -4626,6 +4626,37 @@ Where the kernel has no
 .Va machdep.vmmode ,
 as on arm64, nshd offers vmd as it does on a host.
 .Pp
+A tap that vmd holds open for a VM, as the kernel's open files show,
+belongs to vmd.
+nsh leaves such a tap out of the running configuration, along with the
+lines of a bridge or veb that name it, so no save writes it.
+A
+.Cm commit
+is refused if it configures such a tap, or names it in another
+interface's lines or a bridge's, static addresses and rules included,
+or if it removes a bridge or veb that has such a tap as a port, or
+whose ports nshd could not read.
+nshd reads the kernel's open files again just before it applies any
+configuration, and before each change to a tap, since a VM can take
+one meanwhile.
+The boot, the undo of a failed commit and a rollback leave out each
+change to a tap vmd holds, and say so: a line that names it, the rest
+of its block, or the destruction of a bridge or veb that has it as a
+port.
+A line with several ports, such as
+.Ic member em1 tap0 ,
+still changes the others.
+The rest still runs, but the boot counts as failed, and the undo or
+rollback as not done.
+If the kernel's open files cannot be read, nsh cannot tell vmd's taps
+from others, so it neither shows nor saves the running configuration,
+and nothing is applied.
+The switch that vm.conf names is a bridge or veb in nsh's
+configuration.
+When vmd starts, or a reload adds the switch, vmd sets the switch's
+rdomain, whether it is up and, if vm.conf gives one, its description.
+vm.conf and nsh must agree on these: whichever sets them last wins.
+.Pp
 .Tg ntpd
 .Tg ntp
 .Ic ntp
