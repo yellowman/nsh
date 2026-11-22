@@ -483,7 +483,8 @@ void print_media_word(uint64_t, int, int, FILE *);
 #define LOGIN_CONFIGURE	0x4
 #define LOGIN_ADMIN	0x8
 #define LOGIN_EXEC	0x10
-#define LOGIN_ALL	0x1f
+#define LOGIN_CONSOLE	0x20
+#define LOGIN_ALL	0x3f
 int login_class_perms(const char *);
 int login_perms(uid_t);
 /* a login class or user, as a configuration's line gives it */

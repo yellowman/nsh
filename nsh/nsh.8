@@ -434,6 +434,12 @@ It does so when the editor starts, after it reads
 and after each bind.
 If a sequence of keys other than ESC and one key is bound to either,
 the editor gets its default bindings back.
+.It Cm console
+A VM's serial console, which also needs view.
+Console gives neither operate nor exec, so a user with view and console
+can attach to a VM's console but cannot start or stop the VM.
+The user's own account must also be able to open the console's
+device.
 .El
 .Pp
 Root is always super-user.
@@ -883,9 +889,10 @@ Define a login class, a set of permissions:
 .Cm view ,
 .Cm operate ,
 .Cm configure ,
-.Cm admin
-and
+.Cm admin ,
 .Cm exec
+and
+.Cm console
 (see
 .Sx Login classes and permissions ) .
 Three classes are built in and cannot be changed:
@@ -894,7 +901,7 @@ has view,
 .Cm operator
 has view and operate, and
 .Cm super-user
-has all five.
+has all six.
 .Pp
 .Op no
 .Ic login user Ar name Cm class Ar class

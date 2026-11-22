@@ -1464,7 +1464,7 @@ config_perms(struct request *r, int32_t status)
 	if ((sp = session_find(r->session)) == NULL)
 		return;
 	sp->perms = status > 0 ? status & (NSHD_VIEW | NSHD_OPERATE |
-	    NSHD_CONFIGURE | NSHD_ADMIN | NSHD_EXEC) : 0;
+	    NSHD_CONFIGURE | NSHD_ADMIN | NSHD_EXEC | NSHD_CONSOLE) : 0;
 	config_hello_answer(sp);
 }
 

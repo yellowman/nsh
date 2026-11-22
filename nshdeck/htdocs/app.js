@@ -1244,7 +1244,8 @@ var GRANTS = [
 	["configure", "A candidate of your own, commit and rollback"],
 	["admin", "The shared candidate, and changes to what runs as root " +
 	    "or decides who may log in"],
-	["exec", "Programs nsh runs as you, such as ssh and an editor"]
+	["exec", "Programs nsh runs as you, such as ssh and an editor"],
+	["console", "Attach to a VM's serial console, with view"]
 ];
 
 /*

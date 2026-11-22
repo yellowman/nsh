@@ -43,6 +43,7 @@
 #define NSHD_ADMIN	0x8	/* configure and configure exclusive, and */
 				/* the password hashes */
 #define NSHD_EXEC	0x10	/* running programs; nsh checks this */
+#define NSHD_CONSOLE	0x20	/* a VM's serial console */
 
 /* a client's first message */
 struct nshd_hello {

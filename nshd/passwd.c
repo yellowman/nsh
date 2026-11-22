@@ -107,9 +107,9 @@ validate_cpass(char *cipher, char *cpass)
 /*
  * login class and login user: who may do what through nshd.
  *
- * A class is a set of permissions: view, operate, configure, admin and
- * exec. Three classes are built in and cannot be changed: read-only
- * (view), operator (view and operate) and super-user (all five).
+ * A class is a set of permissions: view, operate, configure, admin,
+ * exec and console. Three classes are built in and cannot be changed:
+ * read-only (view), operator (view and operate) and super-user (all six).
  *
  * A user line gives an account its class. If the account does not
  * exist, the line must give a password, and nshd makes the account with
@@ -136,6 +136,7 @@ const struct argkey login_permtab[] = {
 	{ "configure",	LOGIN_CONFIGURE },
 	{ "admin",	LOGIN_ADMIN },
 	{ "exec",	LOGIN_EXEC },
+	{ "console",	LOGIN_CONSOLE },
 	{ NULL }
 };
 #define LOGIN_NPERMS	(nitems(login_permtab) - 1)
@@ -160,7 +161,7 @@ static int
 login_usage(void)
 {
 	printf("%% login class <name> [view] [operate] [configure] [admin] "
-	    "[exec]\n");
+	    "[exec] [console]\n");
 	printf("%% login user <name> class <class> [password <hash>]\n");
 	printf("%% login user <name> class <class> password "
 	    "plain-text-password\n");
@@ -196,19 +197,19 @@ login_name_ok(const char *what, const char *name)
 int
 login_words_perms(int n, char **words)
 {
+	const struct argkey *k;
 	int i, perms = 0;
-	size_t j;
 
 	for (i = 0; i < n; i++) {
-		for (j = 0; j < LOGIN_NPERMS; j++)
-			if (isprefix(words[i], (char *)login_permtab[j].word))
-				break;
-		if (j == LOGIN_NPERMS) {
-			printf("%% login class: %s is not a permission\n",
-			    words[i]);
+		k = (const struct argkey *)genget(words[i],
+		    (char **)login_permtab, sizeof(*k));
+		if (k == NULL || Ambiguous((void *)k)) {
+			printf("%% login class: %s %s\n", words[i], k == NULL ?
+			    "is not a permission" :
+			    "is ambiguous");
 			return -1;
 		}
-		perms |= login_permtab[j].value;
+		perms |= k->value;
 	}
 	return perms;
 }
