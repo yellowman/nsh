@@ -726,7 +726,8 @@ static const struct argkey vm_actions[] = {
  * daemon's action that runs a program and does not change its
  * configuration (daemon_cmd); an interface's bssid, setpuk and chgpin;
  * a group's carp demotion counter, as group or no group sets it; and
- * vm's actions, as the session's user (vm_apply()).
+ * vm's actions, as the session's user (vm_apply()), which nshdeck asks
+ * for with the VM's id.
  * The session's frontend parses nsh's words for one (op_parse()), and
  * system checks the values with args_check() and runs them (op_run())
  */
@@ -795,6 +796,7 @@ const struct argcmd ops[] = {
 		{ "action",	ARG_NUM, 0, nitems(vm_actions) - 2, 0,
 		    vm_actions },
 		{ "vm",		ARG_WORD, 1, VM_NAMELEN - 1 },
+		{ "id",		ARG_NUM, 1, UINT32_MAX, ARG_NAMED },
 		{ NULL } } },
 };
 const size_t nops = nitems(ops);
@@ -936,7 +938,8 @@ op_crontab(const struct argcmd *c, int set, const struct facts_value *v,
 
 /*
  * Ask vmd as the session's user, so vmd decides who may: -1 if it fails,
- * OP_RUNNING if the VM to start is already running
+ * OP_RUNNING if the VM to start is already running. With an id, vmd
+ * must still call VM id vm
  */
 int
 vm_apply(const struct argcmd *c, int set, const struct facts_value *v,
@@ -945,7 +948,7 @@ vm_apply(const struct argcmd *c, int set, const struct facts_value *v,
 	char vm[VM_NAMELEN];
 
 	args_string(&v[1], vm, sizeof(vm));
-	return vmd_op(v[0].v.i, vm);
+	return vmd_op(v[0].v.i, vm, v[2].type != FACT_NONE ? v[2].v.i : 0);
 }
 
 /*

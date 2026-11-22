@@ -24,7 +24,7 @@ CFLAGS+=-I${.CURDIR}/../lib
 CPPFLAGS+=-DNSH_VERSION=${NSH_VERSION}
 
 SRCS=main.c loop.c compile.c mantab.c client.c nshcmds.c tables.c complete.c
-SRCS+=console.c
+SRCS+=console.c vmconsole.c
 SRCS+=editing.c makeargv.c genget.c stringlist.c prompt.c more.c facts.c
 SRCS+=showfacts.c renderif.c renderrt.c rendersys.c version.c cmdargs.c
 SRCS+=ctlargs.c bgpcommands.c helpcommands.c utils.c hashtable.c utf8.c

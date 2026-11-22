@@ -35,6 +35,12 @@
 					/* not written, at most */
 #define DECK_TERMINALS	4		/* a user's terminals, at most */
 #define DECK_PAGE	32		/* a page's name, in hex */
+/* vmd's VM name characters; a name may not begin with ., - or _ */
+#define DECK_VMCHARS	"abcdefghijklmnopqrstuvwxyz" \
+			"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+
+/* typed frame controls, in order with the bytes typed */
+#define DECK_CTL_BREAK	1		/* a console's BREAK */
 
 /* what a request asks */
 enum deck_kind {
@@ -79,6 +85,9 @@ struct deck_request {
 	char		daemon[NSHD_DAEMON];	/* whose rules */
 	char		page[DECK_PAGE + 1];	/* reserve's or consoles' */
 						/* page, or "" */
+	char		vm[NSHD_VMNAME];	/* an open's VM, for its */
+						/* console, or "" */
+	uint32_t	vmid;		/* and its id, or 0 */
 	int32_t		n;		/* rollback's n, an operation's, */
 					/* rules' or a terminal's rtable, */
 					/* configure mode, or 1 for a */
@@ -92,6 +101,8 @@ struct deck_request {
 					/* NSHD_WATCH_* */
 	int32_t		rows;		/* a terminal's size, or 0 */
 	int32_t		cols;
+	int32_t		start;		/* 1 to start the VM first */
+	int32_t		control;	/* a typed frame's, or 0 */
 	int64_t		last;		/* last console event the */
 					/* page has, or 0 */
 };

@@ -123,6 +123,7 @@
  *	PERMS		A new session: its class's permissions.
  *	LOGIN		A web login: LOGGED, then the permissions.
  *	TERMINAL	A web session's terminal: its pty.
+ *	CONSOLE		A web session's VM console: output, then its tty.
  *	SCRIPT		A part of what a BEGIN or a TEST uses. No
  *			answer.
  *	TEST		Test a daemon's rules. It comes before the BEGIN
@@ -193,6 +194,7 @@
 #include "showfacts.h"
 #include "answer.h"
 #include "session.h"
+#include "vmconsole.h"
 
 #define SYS_PATH	"/sbin:/bin:/usr/sbin:/usr/bin"	/* rc's */
 #define SYS_BATCH	256	/* records made before what is printed is sent */
@@ -213,8 +215,8 @@
  * kinds of stream, besides a show's (FACTS_*): an operation's output, a
  * log file, or a log file followed again after it was rotated; an
  * operation's output for a session that may not see password hashes,
- * with any hash it prints removed; a log file from more of its past; and
- * vm's output, as the session's user
+ * with any hash it prints removed; a log file from more of its past;
+ * vm's output, as the session's user; and a VM console's output
  */
 #define SYS_OPERATION	4
 #define SYS_LOG		5
@@ -222,6 +224,7 @@
 #define SYS_OPERATION_HIDDEN 7
 #define SYS_LOG_PAST	8
 #define SYS_VM		9
+#define SYS_CONSOLE	10
 #define LOG_TAIL	2048	/* a log's last bytes, printed first */
 #define LOG_PAST	65536	/* or these, for SYS_LOG_PAST */
 #define LOG_TURNED	4	/* child's exit status: the log was rotated */
@@ -307,8 +310,8 @@ struct stream {
 	int			 window;	/* messages it may still send */
 	int			 stopped;
 	int			 exits;		/* its status is its child's */
-	uint32_t		 session;	/* a log's follower, else 0 */
-	int			 need;		/* permissions to follow it */
+	uint32_t		 session;	/* a log's or console's, or 0 */
+	int			 need;		/* permissions it needs */
 	char			*log;		/* log file followed, or NULL */
 	int			 text;		/* text, not facts: a log's */
 	int			 status;	/* how its child ended */
@@ -318,6 +321,19 @@ struct stream {
 	size_t			 have;		/* its bytes read so far, */
 	int			 bad;		/* a record it may not send, */
 	struct facts_in		 in;		/* and the child's templates */
+	int			 give;		/* a console's: where its */
+						/* child sends the relay's */
+						/* socket, kept open while */
+						/* the relay runs, or -1 */
+	int			 console;	/* a web console's: its child */
+						/* relays the tty once given */
+	int			 relay;		/* given: its request ended */
+	int			 ending;	/* a relay told to end, which */
+						/* kill kills a second on */
+	struct event		 kill;
+	char			*what;		/* to log: a VM operation or */
+						/* console, and its user; */
+						/* or NULL */
 };
 
 /* the job running, which a child of system's runs, and what it takes */
@@ -352,6 +368,7 @@ struct job {
 	int			 fd;		/* its output, or -1 at its end */
 	int			 killed;	/* the signal its group got last */
 	int			 waits;		/* to start (system_go()) */
+	int			 go;		/* config said GO */
 	struct event		 ev, tm;
 	struct nshd_apply	*apply;
 	struct nshd_parse	 parse;		/* the parser's reading */
@@ -412,6 +429,9 @@ struct client {
 	int			 fd;
 	int			 logged;	/* it logged in */
 	uid_t			 login;		/* as this uid */
+	int			 most;		/* its permissions after a */
+						/* change of login lines, */
+						/* or -1 */
 };
 
 /* what a web login's check sends back */
@@ -527,6 +547,10 @@ static void	system_auth_answer(struct attempt *);
 static void	system_refused(uint32_t, const char *, const char *, ...)
 		    __attribute__((__format__ (printf, 3, 4)));
 static void	system_terminal(uint32_t, struct nshd_systerm *);
+static void	system_console(uint32_t, struct nshd_sysconsole *);
+static int	system_console_sent(struct stream *);
+static void	system_relay_end(struct stream *);
+static void	system_relay_kill(int, short, void *);
 static __dead void system_term_child(int, struct passwd *, int);
 static int	system_whole(uint32_t, const void *, size_t);
 static int	apply_whole(struct nshd_apply *);
@@ -550,7 +574,7 @@ static int	system_stream_child(struct stream *, int, char **, int);
 static void	system_follow(uint32_t, struct nshd_follow *);
 static void	system_vmd(uint32_t, struct nshd_whose *, char *);
 static int	system_tail(int, const char *, off_t);
-static __dead void system_child(int, int, char **, int);
+static __dead void system_child(int, int, int, char **, int);
 static int	system_root(const char *);
 static void	system_drop(void);
 static void	system_stream_read(int, short, void *);
@@ -569,6 +593,7 @@ static void	system_parts_free(void);
 static void	system_begin(uint32_t, struct nshd_begin *);
 static void	system_script(uint32_t, struct nshd_apply *, int);
 static void	system_go(uint32_t);
+static void	system_go_ready(void);
 static void	system_took(uint32_t);
 static void	system_finish(uint32_t, int);
 static void	system_save(uint32_t, struct nshd_save *);
@@ -883,6 +908,7 @@ client_socket(uint32_t session, int fd)
 	cl->uid = uid;
 	cl->web = web_user && uid == web_uid;
 	cl->fd = fd;
+	cl->most = -1;
 	TAILQ_INSERT_TAIL(&clients, cl, entry);
 }
 
@@ -932,6 +958,8 @@ client_drop(struct client *cl)
 			system_auth_stop(a, "its session ended");
 			break;
 		}
+	/* its consoles end with it */
+	system_unfollow(cl->session, -1);
 	TAILQ_REMOVE(&clients, cl, entry);
 	close(cl->fd);
 	free(cl);
@@ -1046,6 +1074,7 @@ system_whole(uint32_t type, const void *data, size_t len)
 	struct nshd_sysop	 so;
 	struct nshd_syslogin	 sl;
 	struct nshd_systerm	 st;
+	struct nshd_sysconsole	 sc;
 	struct nshd_follow	 f;
 	int			 i, r;
 
@@ -1096,6 +1125,13 @@ system_whole(uint32_t type, const void *data, size_t len)
 		    st.size.cols < 1 || st.size.cols > NSHD_TERMSIZE ||
 		    st.size.rtable < -1 || st.size.rtable > RT_TABLEID_MAX ?
 		    -1 : 0);
+	case IMSG_SYS_CONSOLE:
+		if (len != sizeof(sc))
+			return (-1);
+		memcpy(&sc, data, len);
+		return (memchr(sc.con.vm, '\0', sizeof(sc.con.vm)) == NULL ||
+		    sc.con.vm[0] == '\0' || sc.con.id == 0 ||
+		    (sc.con.start != 0 && sc.con.start != 1) ? -1 : 0);
 	case IMSG_SYS_SNAPSHOT:
 		return (len == sizeof(struct nshd_snapshot) ? 0 : -1);
 	case IMSG_SYS_BEGIN:
@@ -1163,6 +1199,7 @@ system_request(uint32_t type, uint32_t id, const void *data, size_t len)
 	struct nshd_sysop	 so;
 	struct nshd_follow	 f;
 	struct nshd_systerm	 st;
+	struct nshd_sysconsole	 sc;
 	struct stream		*s;
 	struct attempt		*at;
 
@@ -1228,6 +1265,10 @@ system_request(uint32_t type, uint32_t id, const void *data, size_t len)
 	case IMSG_SYS_TERMINAL:
 		memcpy(&st, data, sizeof(st));
 		system_terminal(id, &st);
+		break;
+	case IMSG_SYS_CONSOLE:
+		memcpy(&sc, data, sizeof(sc));
+		system_console(id, &sc);
 		break;
 	case IMSG_SYS_OP:
 		memcpy(&so, data, sizeof(so));
@@ -1311,7 +1352,8 @@ system_drain(void)
  * sessions does not run, and ends as one undone. system asks
  * parent to end config: a config that is silent may still run. A
  * rollback that waits so waits on, until parent says that config and
- * every session have ended (system_dispatch_parent())
+ * every session have ended (system_dispatch_parent()). A console ends
+ * as any stopped one does, dropping a relay's socket config cannot take
  */
 static void
 config_gone(const char *fmt, ...)
@@ -1319,7 +1361,7 @@ config_gone(const char *fmt, ...)
 	struct imsgev	*iev = links[CONFIG].iev;
 	struct job	*j;
 	struct queued	*q;
-	struct stream	*s;
+	struct stream	*s, *next;
 	struct attempt	*a;
 	va_list		 ap;
 	char		*why;
@@ -1340,7 +1382,7 @@ config_gone(const char *fmt, ...)
 		free(q);
 	}
 	TAILQ_FOREACH(s, &streams, entry)
-		if (s->pid != 0)
+		if (s->pid != 0 && !s->console)
 			killpg(s->pid, SIGKILL);
 	TAILQ_FOREACH(a, &attempts, entry)
 		killpg(a->pgid, SIGKILL);
@@ -1359,6 +1401,10 @@ config_gone(const char *fmt, ...)
 		system_finish(j->id, NSHD_UNDONE);
 		system_job_free(j);
 	}
+	/* consoles last: the end of one can start the job that waits */
+	TAILQ_FOREACH_SAFE(s, &streams, entry, next)
+		if (s->console)
+			system_stream_stop(s);
 	if (imsg_compose_event(iev_parent, IMSG_CONFIG_END, 0, 0, -1, NULL,
 	    0) == -1)
 		fatal("%s", __func__);
@@ -1523,6 +1569,8 @@ system_op(uint32_t id, struct nshd_sysop *so)
 	struct client	*cl;
 	struct facts_in	 in;
 	struct op_values x;
+	struct stream	*s;
+	char		 vm[VM_NAMELEN], vmid[sizeof(" id 4294967295")];
 	uid_t		 uid;
 	int		 perms;
 
@@ -1565,7 +1613,18 @@ system_op(uint32_t id, struct nshd_sysop *so)
 			return;
 		}
 		op_next = &x;
-		system_stream(id, SYS_VM, NULL, 0);
+		if ((s = system_stream(id, SYS_VM, NULL, 0)) != NULL) {
+			args_string(&x.v[1], vm, sizeof(vm));
+			if (x.v[2].type != FACT_NONE)
+				snprintf(vmid, sizeof(vmid), " id %lld",
+				    (long long)x.v[2].v.i);
+			else
+				vmid[0] = '\0';
+			if (asprintf(&s->what, "vm %s %s%s for %s",
+			    ops[so->row].args[0].keys[x.v[0].v.i].word, vm,
+			    vmid, vmd_as->pw_name) == -1)
+				fatal(NULL);
+		}
 		op_next = NULL;
 		vmd_as = NULL;
 		return;
@@ -1630,7 +1689,7 @@ system_follow(uint32_t id, struct nshd_follow *f)
 static void
 system_vmd(uint32_t id, struct nshd_whose *w, char *vm)
 {
-	char		*argv[] = { vm, NULL };
+	char		*argv[] = { vm, NULL, NULL };
 	struct client	*cl;
 	uid_t		 uid;
 
@@ -1647,8 +1706,137 @@ system_vmd(uint32_t id, struct nshd_whose *w, char *vm)
 		system_end(id, 1, "%% nshd: no user %u\n", uid);
 		return;
 	}
+	/* the tty for nsh's vm console; nshd opens web consoles */
+	if (!cl->web)
+		argv[1] = "tty";
 	system_stream(id, FACTS_VMD, argv, 0);
 	vmd_as = NULL;
+}
+
+/*
+ * The console of VM sc->con.id, which vmd must still call sc->con.vm: a
+ * child opens its tty as the web login's user
+ */
+static void
+system_console(uint32_t id, struct nshd_sysconsole *sc)
+{
+	char		 vmid[11], *argv[] = { sc->con.vm, vmid, NULL, NULL };
+	struct client	*cl;
+	struct stream	*s;
+	struct passwd	*pw;
+	uid_t		 uid;
+	int		 perms, why = 0;
+
+	printed(NULL);
+	if ((cl = client_whose(&sc->whose)) == NULL || !cl->web) {
+		system_end(id, 1, "%% nshd: consoles are for web logins "
+		    "only\n");
+		return;
+	}
+	perms = system_whom(cl, &uid);
+	if (cl->most != -1)
+		perms &= cl->most;
+	if (!system_may(perms, LOGIN_VIEW, "view") ||
+	    !system_may(perms, LOGIN_CONSOLE, "console") ||
+	    (sc->con.start && !system_may(perms, LOGIN_OPERATE, "operate")))
+		why = NSHD_CONSOLE_DENIED;
+	else if (ctl_guest("vmd"))	/* no vmd runs on a VM guest */
+		why = NSHD_CONSOLE_UNAVAILABLE;
+	if (why != 0) {
+		if ((pw = getpwuid(uid)) != NULL)
+			log_info("VM %s id %u console for %s: %s", sc->con.vm,
+			    sc->con.id, pw->pw_name, console_why(why));
+		else
+			log_info("VM %s id %u console for uid %u: %s",
+			    sc->con.vm, sc->con.id, (unsigned int)uid,
+			    console_why(why));
+		system_printed(id, why);
+		return;
+	}
+	if ((vmd_as = getpwuid(uid)) == NULL) {
+		system_end(id, 1, "%% nshd: no user %u\n", uid);
+		return;
+	}
+	snprintf(vmid, sizeof(vmid), "%u", sc->con.id);
+	if (sc->con.start)
+		argv[2] = "start";
+	/* the relay is the session's from now: ending it ends the console */
+	if ((s = system_stream(id, SYS_CONSOLE, argv, 0)) != NULL) {
+		s->console = 1;
+		s->session = cl->session;
+		s->need = LOGIN_VIEW | LOGIN_CONSOLE;
+		if (asprintf(&s->what, "VM %s id %u %sconsole for %s",
+		    sc->con.vm, sc->con.id, sc->con.start ? "start and " : "",
+		    vmd_as->pw_name) == -1)
+			fatal(NULL);
+	}
+	vmd_as = NULL;
+}
+
+/*
+ * Send config the relay's socket, which s's child sent on s->give before
+ * its output ended, unless s was stopped: 1 if sent, and s->give stays
+ * open while the relay runs (system_relay_end()); else 0
+ */
+static int
+system_console_sent(struct stream *s)
+{
+	struct imsgbuf	 ib;
+	struct imsg	 imsg;
+	int		 sock = -1;
+
+	if (imsgbuf_init(&ib, s->give) == -1)
+		fatal("%s", __func__);
+	imsgbuf_allow_fdpass(&ib);
+	if (imsgbuf_read(&ib) == 1 && imsgbuf_get(&ib, &imsg) > 0) {
+		sock = imsg_get_fd(&imsg);
+		imsg_free(&imsg);
+	}
+	imsgbuf_clear(&ib);
+	if (sock != -1 && !s->stopped) {
+		if (imsg_compose_event(links[CONFIG].iev, IMSG_SYS_CONSOLE,
+		    s->id, 0, sock, NULL, 0) == -1)
+			fatal("%s", __func__);
+		return (1);
+	}
+	if (sock != -1)
+		close(sock);
+	close(s->give);
+	s->give = -1;
+	return (0);
+}
+
+/*
+ * End console s's relay: once s->give is closed it drops what waits,
+ * ends a BREAK and closes its tty. A child not yet relaying ends on
+ * SIGTERM, and any left is killed a second on. Its reaping starts a job
+ * that waits for it (system_go_ready())
+ */
+static void
+system_relay_end(struct stream *s)
+{
+	struct timeval	 tv = { 1, 0 };
+
+	if (s->ending)
+		return;
+	if (s->give != -1) {
+		close(s->give);
+		s->give = -1;
+	}
+	killpg(s->pid, SIGTERM);
+	s->ending = 1;
+	evtimer_set(&s->kill, system_relay_kill, s);
+	evtimer_add(&s->kill, &tv);
+}
+
+/* an ending relay's second is up */
+static void
+system_relay_kill(int fd, short event, void *arg)
+{
+	struct stream	*s = arg;
+
+	if (s->pid != 0)
+		killpg(s->pid, SIGKILL);
 }
 
 /* Does perms have need? 1 if so, else 0, after saying name is missing */
@@ -2120,10 +2308,12 @@ system_stream(uint32_t id, int op, char **argv, int table)
 	if ((s = calloc(1, sizeof(*s))) == NULL)
 		fatal(NULL);
 	s->id = id;
+	s->give = -1;
 	s->exits = op == SYS_OPERATION || op == SYS_OPERATION_HIDDEN ||
-	    op == SYS_VM || op == FACTS_VMD;
-	s->text = op == SYS_LOG || op == SYS_LOG_PAST || (op == FACTS_PROGRAM &&
-	    strcmp(argv[0], TCPDUMP) == 0);
+	    op == SYS_VM || op == FACTS_VMD || op == SYS_CONSOLE;
+	/* a console's output is text, the open's answer */
+	s->text = op == SYS_LOG || op == SYS_LOG_PAST || op == SYS_CONSOLE ||
+	    (op == FACTS_PROGRAM && strcmp(argv[0], TCPDUMP) == 0);
 	if (op == SYS_LOG || op == SYS_LOG_PAST)
 		s->log = argv[0];
 	s->window = SYS_WINDOW;
@@ -2146,10 +2336,18 @@ system_stream(uint32_t id, int op, char **argv, int table)
 static int
 system_stream_child(struct stream *s, int op, char **argv, int table)
 {
-	int	 fds[2];
+	int	 fds[2], give[2] = { -1, -1 };
 
 	if (pipe2(fds, O_CLOEXEC) == -1) {
 		system_end(s->id, 1, "%% nshd: pipe: %s\n", strerror(errno));
+		return (-1);
+	}
+	if (op == SYS_CONSOLE && socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC,
+	    0, give) == -1) {
+		system_end(s->id, 1, "%% nshd: socketpair: %s\n",
+		    strerror(errno));
+		close(fds[0]);
+		close(fds[1]);
 		return (-1);
 	}
 	switch (s->pid = system_fork()) {
@@ -2157,13 +2355,24 @@ system_stream_child(struct stream *s, int op, char **argv, int table)
 		system_end(s->id, 1, "%% nshd: fork: %s\n", strerror(errno));
 		close(fds[0]);
 		close(fds[1]);
+		if (give[0] != -1) {
+			close(give[0]);
+			close(give[1]);
+		}
 		return (-1);
 	case 0:
-		system_child(fds[1], op, argv, table);
+		system_child(fds[1], give[1], op, argv, table);
 	}
 	/* as the child does, so neither waits on the other */
 	setpgid(s->pid, s->pid);
 	close(fds[1]);
+	if (give[0] != -1) {
+		close(give[1]);
+		/* read once the child ends; it must not block */
+		if (fcntl(give[0], F_SETFL, O_NONBLOCK) == -1)
+			fatal("%s: fcntl", __func__);
+		s->give = give[0];
+	}
 	s->fd = fds[0];
 	event_set(&s->ev, s->fd, EV_READ | EV_PERSIST, system_stream_read, s);
 	if (s->window > 0)
@@ -2171,15 +2380,16 @@ system_stream_child(struct stream *s, int op, char **argv, int table)
 	return (0);
 }
 
-/* the child: op's text, to fd, with nothing else of system's */
+/* the child: op's text, to fd, with nothing else of system's but give (fd 3) */
 static __dead void
-system_child(int fd, int op, char **argv, int table)
+system_child(int fd, int give, int op, char **argv, int table)
 {
-	char	 buf[8192];
-	size_t	 n;
-	FILE	*f;
-	sigset_t none;
-	int	 null, r, lfd, tries;
+	char		 buf[8192];
+	const char	*errstr;
+	size_t		 n;
+	FILE		*f;
+	sigset_t	 none;
+	int		 null, r, lfd, tries;
 
 	setpgid(0, 0);
 	/* restore the default signal handling, which a program expects */
@@ -2194,7 +2404,10 @@ system_child(int fd, int op, char **argv, int table)
 	    (null = open(_PATH_DEVNULL, O_RDONLY)) == -1 ||
 	    dup2(null, STDIN_FILENO) == -1)
 		_exit(127);
-	closefrom(STDERR_FILENO + 1);
+	if (give != -1 && (dup2(give, STDERR_FILENO + 1) == -1 ||
+	    fcntl(STDERR_FILENO + 1, F_SETFD, FD_CLOEXEC) == -1))
+		_exit(127);
+	closefrom(STDERR_FILENO + (give != -1 ? 2 : 1));
 	switch (op) {
 	case FACTS_PROGRAM:
 		if (nsh_setrtable(table) != 0)
@@ -2228,7 +2441,13 @@ system_child(int fd, int op, char **argv, int table)
 		_exit(r == -1 ? 1 : r);
 	case FACTS_VMD:
 		/* records, not text, as the session's user */
-		_exit(vmd_facts(vmd_as, argv[0]));
+		_exit(vmd_facts(vmd_as, argv[0], argv[1] != NULL));
+	case SYS_CONSOLE:
+		/* open the tty as the session's user; send it on fd 3 */
+		r = vmd_console(vmd_as, argv[0], strtonum(argv[1], 1,
+		    UINT32_MAX, &errstr), argv[2] != NULL, STDERR_FILENO + 1);
+		fflush(stdout);
+		_exit(r);
 	case FACTS_LEASES:
 		/* dhcpd's leases file, mode 0640 */
 		if ((f = fopen(DHCPLEASES, "r")) == NULL) {
@@ -2489,7 +2708,9 @@ static void
 system_stream_stop(struct stream *s)
 {
 	s->stopped = 1;
-	if (s->pid != 0)
+	if (s->pid != 0 && s->console)
+		system_relay_end(s);
+	else if (s->pid != 0)
 		killpg(s->pid, SIGKILL);
 	if (s->fd != -1) {
 		event_del(&s->ev);
@@ -2503,6 +2724,11 @@ system_stream_stop(struct stream *s)
 static void
 system_stream_free(struct stream *s)
 {
+	if (s->ending)
+		evtimer_del(&s->kill);
+	free(s->what);
+	if (s->give != -1)
+		close(s->give);
 	if (s->unit != NULL) {
 		facts_in_free(&s->in);
 		free(s->unit);
@@ -2512,9 +2738,9 @@ system_stream_free(struct stream *s)
 
 /*
  * Stop each log followed for session that perms no longer allow it to
- * follow. Each ends as any stream stopped does, and config then tells
- * the session that the log has ended. Where perms is -1, the session
- * ends, and config stops all it asked for
+ * follow, and each console. Each ends as any stream stopped does, and
+ * config then tells the session that the log has ended. Where perms is
+ * -1, the session ends, and config stops all it asked for but consoles
  */
 static void
 system_unfollow(uint32_t session, int perms)
@@ -2522,17 +2748,44 @@ system_unfollow(uint32_t session, int perms)
 	struct stream	*s, *next;
 
 	TAILQ_FOREACH_SAFE(s, &streams, entry, next)
-		if (s->session == session && (s->need & ~perms) != 0)
+		if (s->session == session && ((s->need & ~perms) != 0 ||
+		    (perms == -1 && s->console)))
 			system_stream_stop(s);
 }
 
-/* end s, with how it went, once its output ends and its child is reaped */
+/*
+ * end s, with how it went, once its output ends and its child is reaped;
+ * a console's request once its relay's socket is given
+ */
 static void
 system_stream_done(struct stream *s)
 {
 	char	*argv[2];
+	int	 status;
 
-	if (s->fd != -1 || s->pid != 0)
+	if (s->fd != -1)
+		return;
+	/* a relay, its request answered, is forgotten once reaped */
+	if (s->relay) {
+		if (s->pid != 0)
+			return;
+		log_info("%s: %s", s->what, s->stopped ? "ended by nshd" :
+		    "ended");
+		TAILQ_REMOVE(&streams, s, entry);
+		system_stream_free(s);
+		system_go_ready();
+		return;
+	}
+	if (s->give != -1 && system_console_sent(s)) {
+		log_info("%s: given", s->what);
+		system_end(s->id, 0, NULL);
+		s->id = 0;
+		s->relay = 1;
+		nstreams--;
+		system_stream_done(s);
+		return;
+	}
+	if (s->pid != 0)
 		return;
 	/* a log newsyslog rotated: follow the new file */
 	if (s->log != NULL && !s->stopped && WIFEXITED(s->status) &&
@@ -2548,11 +2801,18 @@ system_stream_done(struct stream *s)
 		return;
 	}
 	/* an operation's status, or vmd's, is how its child ended */
-	system_end(s->id, s->stopped ? 1 : !s->exits ? 0 :
-	    WIFEXITED(s->status) ? WEXITSTATUS(s->status) : 1, NULL);
+	status = s->stopped ? 1 : !s->exits ? 0 :
+	    WIFEXITED(s->status) ? WEXITSTATUS(s->status) : 1;
+	if (s->what != NULL)
+		log_info("%s: %s", s->what, s->stopped ? "stopped" :
+		    status == 0 ? "done" : s->console ? console_why(status) :
+		    "failed");
+	system_end(s->id, status, NULL);
 	TAILQ_REMOVE(&streams, s, entry);
 	nstreams--;
 	system_stream_free(s);
+	/* a console stopped as it opened */
+	system_go_ready();
 }
 
 /*
@@ -3134,6 +3394,8 @@ system_revoking(uint32_t id, int on, struct login_line *after, uint32_t n)
 		if (then == -1 || (now & ~then) != 0) {
 			rv.sessions[rv.n] = cl->session;
 			rv.perms[rv.n++] = then;
+			/* no new console, and its consoles end now */
+			cl->most = then == -1 ? 0 : then;
 			system_unfollow(cl->session, then);
 		}
 	}
@@ -3394,21 +3656,40 @@ system_script(uint32_t id, struct nshd_apply *a, int revoke)
 }
 
 /*
- * The job that waits, a commit's script or a rollback, starts: config
- * has lowered the permissions of the sessions that would lose one, and
+ * GO for the job that waits, a commit's script or a rollback: config has
+ * lowered the permissions of the sessions that would lose one, and
  * system has stopped the requests of those that ended already
  */
 static void
 system_go(uint32_t id)
 {
 	struct job	*j = job;
-	int		 apply;
 
 	if (j == NULL || !j->waits || j->id != id)
 		return;
+	j->go = 1;
+	evtimer_del(&j->tm);
+	system_go_ready();
+}
+
+/*
+ * The job that waits starts once config said GO and each relay told to
+ * end is reaped, so the change finds no tty open that a session lost
+ */
+static void
+system_go_ready(void)
+{
+	struct job	*j = job;
+	struct stream	*s;
+	int		 apply;
+
+	if (j == NULL || !j->waits || !j->go)
+		return;
+	TAILQ_FOREACH(s, &streams, entry)
+		if (s->ending && s->pid != 0)
+			return;
 	job = NULL;
 	j->waits = 0;
-	evtimer_del(&j->tm);
 	apply = j->kind == JOB_APPLY;
 	system_job(j);
 	/* the script's part is the child's now */

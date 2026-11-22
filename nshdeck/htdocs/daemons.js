@@ -332,6 +332,109 @@ function dinspect(ws, name, rt) {
 	});
 }
 
+/* vmd's VMs, from show vmd status, in a group of box with their actions */
+function dvms(box) {
+	var o = dinsp, det = dgroup(box, "Virtual machines", true);
+	var again = el("button", "Look again"), out = el("pre", null, "term");
+
+	if (o.vms === undefined)
+		dvmlook(o);
+	if (o.vms === null)
+		det.appendChild(el("p", "Asking vmd…", "dim"));
+	else
+		dvmlist(det, o.vms, out);
+	again.type = "button";
+	again.addEventListener("click", function () {
+		dvmlook(o);
+		dinspector();
+	});
+	det.appendChild(again);
+	det.appendChild(out);
+}
+
+/* ask show vmd status for inspection o, then redraw */
+function dvmlook(o) {
+	var n = o.vmasked = (o.vmasked || 0) + 1;
+
+	o.vms = null;
+	ask("GET", "show", { words: "vmd status" }).then(function (j) {
+		if (n !== o.vmasked)
+			return;
+		o.vms = j;
+		if (dinsp === o)
+			dinspector();
+	});
+}
+
+/*
+ * draw answer j's VMs in det, each with its actions, which name the VM
+ * by its id and name together: vmd takes a name of digits for an id
+ */
+function dvmlist(det, j, out) {
+	var vms = of(j, "vm"), msgs = of(j, "message");
+
+	msgs.forEach(function (r) {
+		det.appendChild(el("p", r.text, "dim"));
+	});
+	if (said(j) !== "")
+		det.appendChild(el("p", said(j), "dim"));
+	else if (vms.length === 0 && msgs.length === 0)
+		det.appendChild(el("p", "vmd has no VMs.", "dim"));
+	vms.forEach(function (r) {
+		var row = det.appendChild(el("div", null, "bar"));
+
+		row.appendChild(el("span", r.name, "mono"));
+		row.appendChild(el("span", [r.state, tconsolestate(r.name)].
+		    filter(Boolean).join(" · "), "dim"));
+		dvmacts(r.state).forEach(function (a) {
+			var b = row.appendChild(el("button", a[0]));
+
+			b.type = "button";
+			b.addEventListener("click", function () {
+				var line = "vm " + a[1] + " " + r.name +
+				    " id " + r.id;
+
+				if (a[1] === "console")
+					tconsole(r.name, r.id, false);
+				else if (a[1] === "start console")
+					tconsole(r.name, r.id, true);
+				else
+					operate(line, "0", out);
+			});
+		});
+	});
+}
+
+/* the user's actions on a VM in vmd's state, each [label, vm's word] */
+function dvmacts(state) {
+	var op = granted.indexOf("operate") !== -1;
+	var con = granted.indexOf("view") !== -1 &&
+	    granted.indexOf("console") !== -1;
+	var a = [];
+
+	switch (state) {
+	case "running":
+	case "paused":
+		if (con)
+			a.push(["Console", "console"]);
+		if (op)
+			a.push(state === "running" ? ["Pause", "pause"] :
+			    ["Unpause", "unpause"], ["Stop", "stop"]);
+		break;
+	case "stopping":
+		if (con)
+			a.push(["Console", "console"]);
+		break;
+	case "stopped":
+		if (op)
+			a.push(["Start", "start"]);
+		if (op && con)
+			a.push(["Start with console", "start console"]);
+		break;
+	}
+	return a;	/* waiting or unknown: no actions */
+}
+
 /* was, with o's unstaged edits; o is the inspection before */
 function dkept(o, was) {
 	var now = { enabled: was.enabled, rules: was.rules };
@@ -516,6 +619,9 @@ function dinspector() {
 			}
 		});
 	}
+
+	if (d.name === "vmd")
+		dvms(box);
 
 	if (!d.rules && d.runs) {
 		det = dgroup(box, "Command", true);

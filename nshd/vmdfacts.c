@@ -20,35 +20,48 @@
  * as the session's user, so the socket's permissions apply, and sends
  * system nsh's records (systemproc.c). The child takes only the vmd
  * message types and lengths it knows; any other ends the show. vm start,
- * stop, pause and unpause ask vmd the same way (vmd_op()).
+ * stop, pause and unpause ask vmd the same way (vmd_op()), and a web
+ * login's VM console is found the same way (vmd_console()).
  */
 
 #include <sys/types.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 
 #include <net/if.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <grp.h>
 #include <imsg.h>
 #include <limits.h>
 #include <login_cap.h>
+#include <paths.h>
 #include <poll.h>
 #include <pwd.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "externs.h"
+#include "ctl.h"
 #include "facts.h"
 #include "showfacts.h"
+#include "nshd.h"
+#include "vmconsole.h"
 #include "vmdmsg.h"
 
+#define VMD_ABSENT	(-3)	/* vmd_list(): no VM of that name or id */
+#define VMD_OTHER	(-4)	/* vmd_list(): the VM of that id is another */
 #define VMD_LOOK	250	/* ms between looks at a VM pausing */
+
+static int	vmd_relay(int, int, int);
 
 /* a unit, to system, after its length; the child ends if it cannot */
 static void
@@ -78,9 +91,9 @@ vmd_state(unsigned int mask)
 	return (VMS_UNKNOWN);
 }
 
-/* vi as a record; if it runs, pid, memory used and its tty */
+/* vi as a record; if it runs, pid, memory used and, if tty, its tty */
 static int
-vmd_record(struct facts_out *o, const struct vmop_info_result *vi)
+vmd_record(struct facts_out *o, const struct vmop_info_result *vi, int tty)
 {
 	struct facts_value	 v[VM_NFIELDS];
 	struct passwd		*pw;
@@ -93,8 +106,8 @@ vmd_record(struct facts_out *o, const struct vmop_info_result *vi)
 	if (vi->vir_creator_pid != 0 && vi->vir_id != 0) {
 		facts_u64(&v[VM_PID], vi->vir_creator_pid);
 		facts_u64(&v[VM_USED], vi->vir_used_size);
-		/* the tty, for nsh's vm console */
-		if (vi->vir_ttyname[0] != '\0' &&
+		/* the tty, for nsh's vm console and nshd */
+		if (tty && vi->vir_ttyname[0] != '\0' &&
 		    memchr(vi->vir_ttyname, '\0',
 		    sizeof(vi->vir_ttyname)) != NULL)
 			facts_string(&v[VM_TTY], vi->vir_ttyname);
@@ -138,19 +151,27 @@ vmd_become(struct facts_out *o, struct passwd *pw)
 	return (0);
 }
 
-/*
- * As pw's user, which the child is, a connection to vmd's control
- * socket, with only stdio and getpw left; -1, after saying why, if
- * there is none
- */
+/* restrict the child to promises; -1 after saying why */
 static int
-vmd_open(struct facts_out *o, struct passwd *pw)
+vmd_pledge(struct facts_out *o, const char *promises)
+{
+	if (pledge(promises, NULL) == -1) {
+		facts_message(o, "%% vmd: %s\n", strerror(errno));
+		return (-1);
+	}
+	return (0);
+}
+
+/* connect to vmd's socket; -1 after saying why, with *denied set if refused */
+static int
+vmd_open(struct facts_out *o, struct passwd *pw, int *denied)
 {
 	struct sockaddr_un	 sun;
 	int			 fd;
 
-	if (pledge("stdio unix getpw", NULL) == -1 ||
-	    (fd = socket(AF_UNIX, SOCK_STREAM, 0)) == -1) {
+	if (denied != NULL)
+		*denied = 0;
+	if ((fd = socket(AF_UNIX, SOCK_STREAM, 0)) == -1) {
 		facts_message(o, "%% vmd: %s\n", strerror(errno));
 		return (-1);
 	}
@@ -158,6 +179,8 @@ vmd_open(struct facts_out *o, struct passwd *pw)
 	sun.sun_family = AF_UNIX;
 	strlcpy(sun.sun_path, VMD_SOCKET, sizeof(sun.sun_path));
 	if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) == -1) {
+		if ((errno == EACCES || errno == EPERM) && denied != NULL)
+			*denied = 1;
 		if (errno == EACCES || errno == EPERM)
 			facts_message(o, "%% vmd: %s may not use its control "
 			    "socket\n", pw->pw_name);
@@ -165,10 +188,6 @@ vmd_open(struct facts_out *o, struct passwd *pw)
 			facts_message(o, "%% vmd is not running\n");
 		else
 			facts_message(o, "%% vmd: %s\n", strerror(errno));
-		return (-1);
-	}
-	if (pledge("stdio getpw", NULL) == -1) {
-		facts_message(o, "%% vmd: %s\n", strerror(errno));
 		return (-1);
 	}
 	return (fd);
@@ -223,12 +242,12 @@ vmd_next(int fd, struct imsgbuf *ib, struct imsg *imsg)
 }
 
 /*
- * vmd's answer, on fd: each VM, or the one vm names if vm is not NULL,
- * as a record, and that one in *got if got is not NULL. 0, or -1 after
- * saying why the show ends
+ * send vmd's VMs, or only vm, as records; with id, only VM id, which vmd
+ * must call vm; and that VM in *got if got is not NULL. VMD_ABSENT,
+ * VMD_OTHER or -1 after saying why
  */
 static int
-vmd_list(struct facts_out *o, int fd, const char *vm,
+vmd_list(struct facts_out *o, int fd, const char *vm, uint32_t id, int tty,
     struct vmop_info_result *got)
 {
 	struct imsgbuf		 ib;
@@ -255,12 +274,19 @@ vmd_list(struct facts_out *o, int fd, const char *vm,
 			    memchr(vi.vir_name, '\0',
 			    sizeof(vi.vir_name)) == NULL)
 				goto unread;
-			if (vm != NULL && !vmd_named(&vi, vm))
+			if (id != 0 ? vi.vir_id != id :
+			    vm != NULL && !vmd_named(&vi, vm))
 				break;
+			if (id != 0 && strcmp(vi.vir_name, vm) != 0) {
+				imsg_free(&imsg);
+				facts_message(o, "%% vmd's VM %u is %s, not "
+				    "%s\n", id, vi.vir_name, vm);
+				return (VMD_OTHER);
+			}
 			found = 1;
 			if (got != NULL)
 				*got = vi;
-			if (vmd_record(o, &vi) == -1) {
+			if (vmd_record(o, &vi, tty) == -1) {
 				imsg_free(&imsg);
 				facts_message(o, "%% nshd: VM %s cannot be "
 				    "sent\n", vi.vir_name);
@@ -277,8 +303,13 @@ vmd_list(struct facts_out *o, int fd, const char *vm,
 				return (-1);
 			}
 			if (vm != NULL && !found) {
-				facts_message(o, "%% vmd has no VM %s\n", vm);
-				return (-1);
+				if (id != 0)
+					facts_message(o, "%% vmd has no VM %s "
+					    "with id %u\n", vm, id);
+				else
+					facts_message(o, "%% vmd has no VM "
+					    "%s\n", vm);
+				return (VMD_ABSENT);
 			}
 			return (0);
 		case IMSG_CTL_FAIL:
@@ -298,20 +329,19 @@ vmd_list(struct facts_out *o, int fd, const char *vm,
 	return (-1);
 }
 
-/*
- * In system's child for show vmd status: as pw's user, each VM vmd has,
- * or the one vm names if vm is not NULL, to system. The child's exit
- * status: 0, or 1 after saying why the show ends
- */
+/* show vmd status in system's child, as pw's user; 1 after saying why */
 int
-vmd_facts(struct passwd *pw, const char *vm)
+vmd_facts(struct passwd *pw, const char *vm, int tty)
 {
 	struct facts_out	 o;
 	int			 fd;
 
 	facts_out_init(&o, vmd_unit, NULL);
-	if (vmd_become(&o, pw) == -1 || (fd = vmd_open(&o, pw)) == -1 ||
-	    vmd_list(&o, fd, vm, NULL) == -1)
+	if (vmd_become(&o, pw) == -1 ||
+	    vmd_pledge(&o, "stdio unix getpw") == -1 ||
+	    (fd = vmd_open(&o, pw, NULL)) == -1 ||
+	    vmd_pledge(&o, "stdio getpw") == -1 ||
+	    vmd_list(&o, fd, vm, 0, tty, NULL) < 0)
 		return (1);
 	return (0);
 }
@@ -568,21 +598,45 @@ vmd_pause(int fd, int unpause, const char *vm, int byid,
 }
 
 /*
+ * read VM id's record from vmd on fd into c, if vmd still calls it vm;
+ * NSHD_CONSOLE_* after saying why
+ */
+static int
+vmd_vm(int fd, const char *vm, uint32_t id, struct console_vm *c)
+{
+	struct facts_out	 o;
+	struct facts_in		 in;
+	int			 r;
+
+	memset(c, 0, sizeof(*c));
+	facts_in_init(&in, console_record, c);
+	facts_out_init(&o, vmd_read, &in);
+	r = vmd_list(&o, fd, vm, id, 1, NULL);
+	facts_in_free(&in);
+	if (r == VMD_ABSENT)
+		return (NSHD_CONSOLE_STOPPED);
+	if (r == VMD_OTHER)
+		return (NSHD_CONSOLE_STALE);
+	return (r < 0 ? NSHD_CONSOLE_UNAVAILABLE : 0);
+}
+
+/*
  * In system's child for vm's actions, as the session's user: ask vmd
  * to start, stop, pause or unpause the VM vm names, by its id if vm is
- * a number, as vmctl reads one, else by its name. 0 if vmd did,
- * OP_RUNNING if the VM to start is already running, else -1 after saying
- * why
+ * a number, as vmctl reads one, else by its name. With id, it is VM id,
+ * which vmd must still call vm, asked for by its name on the same
+ * connection. 0 if vmd did, OP_RUNNING if the VM to start is already
+ * running, else -1 after saying why
  */
 int
-vmd_op(int action, const char *vm)
+vmd_op(int action, const char *vm, uint32_t id)
 {
 	struct facts_out	 o;
 	struct facts_in		 in;
 	struct vmop_info_result	 vi;
 	struct passwd		*pw;
 	const char		*errstr;
-	int			 fd, r = -1;
+	int			 fd, byid, r = -1;
 
 	if ((pw = getpwuid(getuid())) == NULL) {
 		printf("%% nshd: no user %u\n", (unsigned int)getuid());
@@ -591,15 +645,214 @@ vmd_op(int action, const char *vm)
 	facts_in_init(&in, vmd_print, NULL);
 	facts_out_init(&o, vmd_read, &in);
 	/* first that vmd has the VM, which a start's reply does not say */
-	if ((fd = vmd_open(&o, pw)) != -1 &&
-	    vmd_list(&o, fd, vm, &vi) == 0) {
+	if (vmd_pledge(&o, "stdio unix getpw") == 0 &&
+	    (fd = vmd_open(&o, pw, NULL)) != -1 &&
+	    vmd_pledge(&o, "stdio getpw") == 0 &&
+	    vmd_list(&o, fd, vm, id, 0, &vi) == 0) {
 		(void)strtonum(vm, 1, UINT32_MAX, &errstr);
+		byid = id == 0 && errstr == NULL;
 		if (action == VMA_PAUSE || action == VMA_UNPAUSE)
-			r = vmd_pause(fd, action == VMA_UNPAUSE, vm,
-			    errstr == NULL, &vi);
+			r = vmd_pause(fd, action == VMA_UNPAUSE, vm, byid,
+			    &vi);
 		else
-			r = vmd_ask(fd, action == VMA_STOP, vm, errstr == NULL);
+			r = vmd_ask(fd, action == VMA_STOP, vm, byid);
 	}
 	facts_in_free(&in);
 	return (r);
+}
+
+/*
+ * The console of VM id, which vmd must still call vm, for a web login:
+ * start it if start, by its name on the connection that found it, open
+ * its tty, and once vmd names it again, relay it to a socket sent on
+ * give, until system closes give (vmd_relay()). 0 once the relay ends,
+ * or NSHD_CONSOLE_* after saying why
+ */
+int
+vmd_console(struct passwd *pw, const char *vm, uint32_t id, int start,
+    int give)
+{
+	struct facts_out	 o;
+	struct facts_in		 in;
+	struct console_vm	 c, again, none;
+	struct imsgbuf		 ib;
+	int			 fd, tty, why, denied, null, sp[2];
+
+	/* the request's output is text: print o's messages */
+	memset(&none, 0, sizeof(none));
+	facts_in_init(&in, console_record, &none);
+	facts_out_init(&o, vmd_read, &in);
+	if (vmd_become(&o, pw) == -1 || vmd_pledge(&o, "stdio rpath wpath "
+	    "tty flock unix sendfd getpw") == -1)
+		return (NSHD_CONSOLE_FAILED);
+	if ((fd = vmd_open(&o, pw, &denied)) == -1)
+		return (denied ? NSHD_CONSOLE_DENIED :
+		    NSHD_CONSOLE_UNAVAILABLE);
+	if (vmd_pledge(&o, "stdio rpath wpath tty flock sendfd getpw") == -1)
+		return (NSHD_CONSOLE_FAILED);
+	if ((why = vmd_vm(fd, vm, id, &c)) != 0)
+		return (why);
+	/* vmd_ask() says how the start went; a VM already running is used */
+	if (start) {
+		if ((why = vmd_ask(fd, 0, c.name, 0)) != 0 &&
+		    why != OP_RUNNING)
+			return (NSHD_CONSOLE_FAILED);
+		if ((why = vmd_vm(fd, vm, id, &c)) != 0)
+			return (why);
+	}
+	if (c.tty[0] == '\0') {
+		printf("%% VM %s is not running\n", c.name);
+		return (NSHD_CONSOLE_STOPPED);
+	}
+	if ((tty = console_open(&c, &why)) == -1)
+		return (why);
+	/* recheck with vmd that the tty is still the VM's */
+	if ((why = vmd_vm(fd, vm, id, &again)) != 0 ||
+	    !console_same(&c, &again, tty)) {
+		if (why == 0)
+			printf("%% VM %s changed while its console opened; "
+			    "try again\n", c.name);
+		close(tty);
+		return (why == NSHD_CONSOLE_UNAVAILABLE ? why :
+		    NSHD_CONSOLE_STALE);
+	}
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sp) == -1 ||
+	    imsgbuf_init(&ib, give) == -1) {
+		printf("%% nshd: %s\n", strerror(errno));
+		return (NSHD_CONSOLE_FAILED);
+	}
+	imsgbuf_allow_fdpass(&ib);
+	if (imsg_compose(&ib, 0, 0, 0, sp[0], NULL, 0) == -1 ||
+	    imsgbuf_flush(&ib) == -1) {
+		printf("%% nshd: cannot pass the console: %s\n",
+		    strerror(errno));
+		return (NSHD_CONSOLE_FAILED);
+	}
+	imsgbuf_clear(&ib);
+	close(fd);
+	/* the request's output ends here; the relay goes on */
+	fflush(stdout);
+	if ((null = open(_PATH_DEVNULL, O_RDWR)) == -1 ||
+	    dup2(null, STDOUT_FILENO) == -1 ||
+	    dup2(null, STDERR_FILENO) == -1 ||
+	    pledge("stdio tty", NULL) == -1)
+		_exit(NSHD_CONSOLE_FAILED);
+	close(null);
+	return (vmd_relay(tty, sp[1], give));
+}
+
+/*
+ * Relay tty and nshdeck's sock (NSHD_RELAY_*) until the VM stops, nshdeck
+ * closes sock or system closes give to end the console. A BREAK lasts a
+ * second, and nothing is taken from sock meanwhile. At the end, what
+ * waits is dropped, the BREAK ended and the tty closed: 0
+ */
+static int
+vmd_relay(int tty, int sock, int give)
+{
+	struct pollfd	 pfd[3];
+	struct timespec	 now, until = { 0, 0 };
+	unsigned char	 out[1 + NSHD_RELAY_MAX], in[1 + NSHD_RELAY_MAX];
+	size_t		 outlen = 0, inlen = 0, inoff = 0;
+	ssize_t		 n;
+	int		 breaking = 0, why = 0, wait;
+
+	/* a signal's end would leave a BREAK on: system closes give */
+	signal(SIGTERM, SIG_IGN);
+	if (fcntl(tty, F_SETFL, O_NONBLOCK) == -1 ||
+	    fcntl(sock, F_SETFL, O_NONBLOCK) == -1)
+		why = NSHD_CONSOLE_FAILED;
+	while (why == 0) {
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (breaking && timespeccmp(&now, &until, >=)) {
+			ioctl(tty, TIOCCBRK, NULL);
+			breaking = 0;
+		}
+		wait = !breaking ? INFTIM : (until.tv_sec - now.tv_sec) *
+		    1000 + (until.tv_nsec - now.tv_nsec) / 1000000 + 1;
+		/*
+		 * The VM's bytes, one packet at a time; typed ones in turn.
+		 * The tty only for what it waits for: a hangup it cannot act
+		 * on yet would wake it at once, and again. sock always, as
+		 * nshdeck's hangup ends it
+		 */
+		pfd[0].events = (outlen == 0 ? POLLIN : 0) |
+		    (inoff < inlen ? POLLOUT : 0);
+		pfd[0].fd = pfd[0].events != 0 ? tty : -1;
+		pfd[1].events = (outlen > 0 ? POLLOUT : 0) |
+		    (inoff == inlen && !breaking ? POLLIN : 0);
+		pfd[1].fd = sock;
+		pfd[2].fd = give;
+		pfd[2].events = POLLIN;
+		if (poll(pfd, 3, wait) == -1) {
+			if (errno != EINTR)
+				why = NSHD_CONSOLE_FAILED;
+			continue;
+		}
+		if (pfd[2].revents & (POLLIN | POLLHUP)) {
+			why = NSHD_CONSOLE_DENIED;	/* system ended it */
+			break;
+		}
+		/* nshdeck is gone: what it typed goes no further */
+		if (pfd[1].revents & (POLLHUP | POLLERR))
+			break;
+		if (outlen == 0 && (pfd[0].revents & (POLLIN | POLLHUP))) {
+			/* the VM stopped: vmd's pty lost its carrier */
+			if ((n = read(tty, out + 1, NSHD_RELAY_MAX)) == 0 ||
+			    (n == -1 && errno != EAGAIN && errno != EINTR)) {
+				why = NSHD_CONSOLE_STOPPED;
+				break;
+			}
+			if (n > 0) {
+				out[0] = NSHD_RELAY_DATA;
+				outlen = n + 1;
+			}
+		}
+		if (outlen > 0) {
+			if (send(sock, out, outlen, MSG_NOSIGNAL) != -1)
+				outlen = 0;
+			else if (errno != EAGAIN && errno != EINTR)
+				break;		/* nshdeck is gone */
+		}
+		if (inoff == inlen && !breaking &&
+		    (pfd[1].revents & (POLLIN | POLLHUP))) {
+			if ((n = recv(sock, in, sizeof(in), 0)) == 0 ||
+			    (n == -1 && errno != EAGAIN && errno != EINTR))
+				break;		/* nshdeck closed it */
+			if (n > 1 && in[0] == NSHD_RELAY_DATA) {
+				inoff = 1;
+				inlen = n;
+			} else if (n == 1 && in[0] == NSHD_RELAY_BREAK) {
+				/* what came before it is written */
+				ioctl(tty, TIOCSBRK, NULL);
+				breaking = 1;
+				clock_gettime(CLOCK_MONOTONIC, &until);
+				until.tv_sec++;
+			} else if (n > 0)
+				break;		/* not a relay's packet */
+		}
+		if (inoff < inlen) {
+			if ((n = write(tty, in + inoff, inlen - inoff)) > 0)
+				inoff += n;
+			else if (n == -1 && errno != EAGAIN && errno != EINTR) {
+				why = NSHD_CONSOLE_STOPPED;
+				break;
+			}
+			if (inoff == inlen)
+				inoff = inlen = 0;
+		}
+	}
+	/* what waits is dropped, and the BREAK ended, with the console */
+	tcflush(tty, TCIOFLUSH);
+	if (breaking)
+		ioctl(tty, TIOCCBRK, NULL);
+	if (why != 0) {
+		out[0] = NSHD_RELAY_END;
+		out[1] = why;
+		send(sock, out, 2, MSG_NOSIGNAL);
+	}
+	close(tty);
+	close(sock);
+	close(give);
+	return (0);
 }

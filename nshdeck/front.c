@@ -151,6 +151,10 @@ struct params {
 #define F_CHANNEL	0x400000
 #define F_SEQ		0x800000
 #define F_PAGE		0x1000000
+#define F_VM		0x2000000
+#define F_START		0x4000000
+#define F_CONTROL	0x8000000
+#define F_VMID		0x10000000
 static const struct endpoint {
 	const char	*name;
 	int		 kind;
@@ -171,10 +175,10 @@ static const struct endpoint {
 	{ "complete",	DECK_COMPLETE,	0, F_LINE | F_HELP },
 	{ "reserve",	DECK_RESERVE,	1, F_PAGE },
 	{ "open",	DECK_OPEN,	1, F_PAGE | F_CHANNEL | F_ROWS |
-	    F_COLS | F_RTABLE },
+	    F_COLS | F_RTABLE | F_VM | F_VMID | F_START },
 	{ "consoles",	DECK_CONSOLES,	0, F_PAGE },
 	{ "type",	DECK_TYPE,	1, F_PAGE | F_CHANNEL | F_SEQ |
-	    F_DATA | F_ROWS | F_COLS },
+	    F_DATA | F_ROWS | F_COLS | F_CONTROL },
 	{ "close",	DECK_CLOSE,	1, F_PAGE | F_CHANNEL },
 	{ "events",	DECK_EVENTS,	0, F_LOGS },
 	{ "rules",	DECK_RULES,	0, F_DAEMON | F_RTABLE },
@@ -680,7 +684,8 @@ front_fields(const char *form, int fields, struct deck_request *r,
 		{ "channel", F_CHANNEL }, { "seq", F_SEQ },
 		{ "daemon", F_DAEMON }, { "text", F_TEXT },
 		{ "interface", F_IFNAME }, { "bridge", F_BRIDGE },
-		{ "page", F_PAGE },
+		{ "page", F_PAGE }, { "vm", F_VM }, { "id", F_VMID },
+		{ "start", F_START }, { "control", F_CONTROL },
 	};
 	char		 key[16], value[NSHD_LINE];
 	const char	*p, *eq, *end;
@@ -718,6 +723,13 @@ front_fields(const char *form, int fields, struct deck_request *r,
 	/* an open names its channel; and a terminal's table, or -1, the */
 	/* login's own, if it was not given */
 	if (r->kind == DECK_OPEN && (seen & F_CHANNEL) == 0)
+		return (-1);
+	/* vm and its id go together; start needs vm; a console has no rtable */
+	if (((seen & F_VM) == 0) != ((seen & F_VMID) == 0))
+		return (-1);
+	if ((seen & F_START) && (seen & F_VM) == 0)
+		return (-1);
+	if ((seen & F_VM) && (seen & F_RTABLE))
 		return (-1);
 	/* a frame typed has its sequence */
 	if (r->kind == DECK_TYPE && (seen & F_SEQ) == 0)
@@ -825,6 +837,26 @@ front_field(int f, const char *v, struct deck_request *r)
 	case F_CHANNEL:
 		r->channel = strtonum(v, 1, INT32_MAX, &errstr);
 		return (errstr == NULL ? 0 : -1);
+	case F_VM:
+		/* a VM name vmd accepts */
+		if (v[0] == '\0' || strchr(".-_", v[0]) != NULL ||
+		    strlen(v) >= sizeof(r->vm) ||
+		    strspn(v, DECK_VMCHARS) != strlen(v))
+			return (-1);
+		strlcpy(r->vm, v, sizeof(r->vm));
+		return (0);
+	case F_VMID:
+		r->vmid = strtonum(v, 1, UINT32_MAX, &errstr);
+		return (errstr == NULL ? 0 : -1);
+	case F_START:
+		r->start = strtonum(v, 0, 1, &errstr);
+		return (errstr == NULL ? 0 : -1);
+	case F_CONTROL:
+		/* "break" is the only control */
+		if (strcmp(v, "break") != 0)
+			return (-1);
+		r->control = DECK_CTL_BREAK;
+		return (0);
 	case F_PAGE:
 		/* DECK_PAGE lowercase hex digits */
 		if (strlen(v) != DECK_PAGE ||

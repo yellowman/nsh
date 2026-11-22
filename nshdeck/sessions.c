@@ -76,6 +76,8 @@
 #define DECK_PAST	(64 * 1024)	/* a log's text kept for a new */
 					/* stream, at most */
 #define DECK_LOGS	4		/* the logs a stream may follow */
+#define DECK_LABEL	(NSHD_VMNAME + sizeof(" \302\267 console"))
+					/* a terminal's label, with its NUL */
 
 /* a literal, to JSON j */
 #define J(j, s)		j_raw((j), (s), sizeof(s) - 1)
@@ -160,7 +162,7 @@ struct terminal {
 	int32_t			 rows;		/* its open's size */
 	int32_t			 cols;
 	int			 state;
-	int			 pty;		/* or -1 */
+	int			 pty;		/* or a relay's socket, or -1 */
 	struct event		 ev;
 	short			 events;
 	struct event		 follow;	/* ends it, if not followed */
@@ -173,6 +175,17 @@ struct terminal {
 	int			 lastlen;
 	int32_t			 lastrows;	/* and size */
 	int32_t			 lastcols;
+	char			 vm[NSHD_VMNAME];	/* a console's VM, */
+						/* else "" */
+	uint32_t		 vmid;		/* and its id */
+	int			 start;		/* start the VM first */
+	char			*said;		/* what nshd printed */
+	size_t			 saidlen;	/* starting the VM */
+	struct event		 brk;		/* ends a BREAK */
+	int			 breaking;	/* a BREAK is on */
+	ssize_t			 brkat;		/* where a BREAK waits in */
+						/* typed, or -1 */
+	int32_t			 lastcontrol;	/* the last frame's */
 };
 
 struct user {
@@ -281,11 +294,19 @@ static void	 page_free(struct user *, struct page *);
 static struct terminal *term_channel(struct user *, uint32_t);
 static struct terminal *term_named(struct user *, struct deck_request *);
 static void	 term_started(struct user *, uint32_t, int32_t);
+static void	 term_said(struct terminal *, const char *, size_t);
 static void	 term_ready(struct terminal *);
+static const char *term_label(struct terminal *, char *, size_t);
 static void	 term_unfollowed(int, short, void *);
 static void	 term_io(int, short, void *);
+static void	 term_out(struct terminal *, const unsigned char *, size_t);
 static void	 term_event(struct terminal *);
-static void	 term_end(struct user *, struct terminal *, const char *);
+static void	 term_end(struct user *, struct terminal *, const char *,
+		    const char *);
+static const char *term_reason(struct terminal *, int32_t);
+static ssize_t	term_relay(struct terminal *, int, const u_char *, size_t);
+static void	 term_breakat(struct terminal *);
+static void	 term_unbreak(int, short, void *);
 static void	 typed(uint32_t, struct user *, struct deck_request *);
 static void	 gone(uint32_t);
 static void	 logout(struct user *, const char *);
@@ -398,7 +419,14 @@ sessions_front(int fd, short event, void *arg)
 			    memchr(r.comment, '\0', sizeof(r.comment)) ==
 			    NULL || memchr(r.daemon, '\0', sizeof(r.daemon)) ==
 			    NULL || memchr(r.page, '\0', sizeof(r.page)) ==
-			    NULL || ((r.kind == DECK_RESERVE ||
+			    NULL || memchr(r.vm, '\0', sizeof(r.vm)) == NULL ||
+			    strspn(r.vm, DECK_VMCHARS) != strlen(r.vm) ||
+			    (r.vm[0] == '\0') != (r.vmid == 0) ||
+			    (r.start != 0 && r.start != 1) ||
+			    (r.start && r.vm[0] == '\0') ||
+			    (r.control != 0 && (r.control != DECK_CTL_BREAK ||
+			    r.kind != DECK_TYPE)) ||
+			    ((r.kind == DECK_RESERVE ||
 			    r.kind == DECK_CONSOLES || r.kind == DECK_OPEN ||
 			    r.kind == DECK_TYPE || r.kind == DECK_CLOSE) &&
 			    (strlen(r.page) != DECK_PAGE ||
@@ -753,16 +781,21 @@ sessions_nshd(int fd, short event, void *arg)
 			}
 			break;
 		case IMSG_CTL_TERMINAL:
-			/* a terminal's pty, before its result */
+		case IMSG_CTL_CONSOLE:
+			/* nsh's pty or a console's relay, before */
+			/* its result */
 			if ((pty = imsg_get_fd(&imsg)) == -1 ||
-			    u->cur == NULL || u->cur->r.kind != DECK_OPEN) {
+			    u->cur == NULL || u->cur->r.kind != DECK_OPEN ||
+			    (u->cur->r.vm[0] != '\0') !=
+			    (imsg_get_type(&imsg) == IMSG_CTL_CONSOLE)) {
 				if (pty != -1)
 					close(pty);
 				imsg_free(&imsg);
 				logout(u, "nshd sent a terminal not asked for");
 				return;
 			}
-			/* it may be closed; nsh ends as it closes */
+			/* close it if unwanted; that ends nsh, or */
+			/* frees the console */
 			if ((t = term_channel(u, u->cur->channel)) == NULL ||
 			    t->pty != -1)
 				close(pty);
@@ -917,6 +950,8 @@ logged(struct user *u, int32_t status)
 	u->out = NULL;
 	u->outlen = 0;
 	log_info("%s logged in", u->name);
+	/* watch u's permissions from now on */
+	rewatch(u);
 	next(u);
 }
 
@@ -1081,6 +1116,7 @@ next(struct user *u)
 	struct nshd_op		 op;
 	struct nshd_watch	 w;
 	struct nshd_terminal	 tm;
+	struct nshd_console	 con;
 	struct pending		*p;
 
 	if (u->cur != NULL || u->state != U_READY ||
@@ -1142,6 +1178,14 @@ next(struct user *u)
 		ask(u, u->naming ? IMSG_CTL_NAMES : IMSG_CTL_COMMANDS, NULL, 0);
 		break;
 	case DECK_OPEN:
+		if (p->r.vm[0] != '\0') {
+			memset(&con, 0, sizeof(con));
+			strlcpy(con.vm, p->r.vm, sizeof(con.vm));
+			con.id = p->r.vmid;
+			con.start = p->r.start;
+			ask(u, IMSG_CTL_CONSOLE, &con, sizeof(con));
+			break;
+		}
 		memset(&tm, 0, sizeof(tm));
 		tm.rows = p->r.rows > 0 ? p->r.rows : 24;
 		tm.cols = p->r.cols > 0 ? p->r.cols : 80;
@@ -1428,22 +1472,38 @@ answering(struct user *u)
 	return (NULL);
 }
 
-/* a notice nshd sent u, as an event, to each stream that wants it */
+/* send nshd's notice to u's streams; lost permissions end consoles */
 static void
 noticed(struct user *u, struct ibuf *b)
 {
 	static const char	*kinds[] = { "", "commit", "confirmed",
 				    "applied", "back", "lock", "unlock",
-				    "links", "routes", "log", "logend" };
+				    "links", "routes", "log", "logend",
+				    "perms" };
 	struct nshd_notice	 nt;
 	struct stream		*s;
+	struct terminal		*t, *next;
 	struct jbuf		 j = { NULL, 0, 0 };
+	char			 why[128];
 	size_t			 i = 0;
 	int			 log = 0;
 
 	if (ibuf_get(b, &nt, sizeof(nt)) == -1 || nt.kind < 1 ||
 	    nt.kind >= (int)(sizeof(kinds) / sizeof(kinds[0])))
 		return;
+	if (nt.kind == NSHD_NOTICE_PERMS) {
+		if (nt.n == u->perms)
+			return;
+		u->perms = nt.n;
+		snprintf(why, sizeof(why), "%% Not allowed: your login class "
+		    "no longer has the %s permission", nt.n != -1 &&
+		    (nt.n & NSHD_VIEW) ? "console" : "view");
+		TAILQ_FOREACH_SAFE(t, &u->terms, entry, next)
+			if (t->vm[0] != '\0' && (nt.n == -1 ||
+			    (nt.n & NSHD_VIEW) == 0 ||
+			    (nt.n & NSHD_CONSOLE) == 0))
+				term_end(u, t, "denied", why);
+	}
 	if (nt.kind == NSHD_NOTICE_LOG || nt.kind == NSHD_NOTICE_LOGEND) {
 		log = nt.n;
 		for (i = 0; i < DECK_LOGS &&
@@ -1524,19 +1584,14 @@ past_free(struct past *p)
 	p->len = 0;
 }
 
-/*
- * What u's streams want nshd to watch, if that changed, asked ahead of
- * u's other requests: commits and routes while any stream is open, and
- * the logs any of them follows, each from more of its past than nsh
- * shows, for the page to scroll back through
- */
+/* have nshd watch u's permissions, and what u's streams want */
 static void
 rewatch(struct user *u)
 {
 	struct stream	*s;
 	struct pending	*p;
 	size_t		 i;
-	int		 want = 0;
+	int		 want = NSHD_WATCH_PERMS;
 
 	TAILQ_FOREACH(s, &u->streams, entry)
 		want |= NSHD_WATCH_COMMITS | NSHD_WATCH_ROUTING |
@@ -1581,14 +1636,16 @@ reserved(uint32_t id, struct user *u, struct deck_request *r)
 	t->pty = -1;
 	evtimer_set(&t->follow, term_unfollowed, t);
 	evtimer_add(&t->follow, &tv);
+	evtimer_set(&t->brk, term_unbreak, t);
+	t->brkat = -1;
 	TAILQ_INSERT_TAIL(&u->terms, t, entry);
 	u->nterms++;
 	reply(id, 200, "{\"ok\":true,\"channel\":%u}", t->channel);
 }
 
 /*
- * Open the reserved terminal on r's channel: ask nshd for its nsh, and
- * answer at once, the same way to a repeat.
+ * Open the reserved terminal on r's channel: ask nshd for its nsh, or for
+ * the console of r's VM, and answer at once, the same way to a repeat.
  */
 static void
 opened(uint32_t id, struct user *u, struct deck_request *r)
@@ -1596,6 +1653,7 @@ opened(uint32_t id, struct user *u, struct deck_request *r)
 	struct timeval	 tv = { DECK_FOLLOW, 0 };
 	struct terminal	*t, *o;
 	struct pending	*p;
+	char		 label[DECK_LABEL];
 	int		 n;
 
 	if ((t = term_named(u, r)) == NULL) {
@@ -1609,12 +1667,14 @@ opened(uint32_t id, struct user *u, struct deck_request *r)
 	}
 	if (t->state != TS_RESERVED) {
 		if (t->rows != r->rows || t->cols != r->cols ||
-		    t->rtable != r->n)
+		    t->rtable != r->n || strcmp(t->vm, r->vm) != 0 ||
+		    t->vmid != r->vmid || t->start != r->start)
 			reply(id, 409, "{\"error\":\"the terminal was opened "
 			    "with other fields\"}");
 		else
 			reply(id, 200, "{\"ok\":true,\"channel\":%u,"
-			    "\"label\":\"nsh %d\"}", t->channel, t->n);
+			    "\"label\":\"%s\"}", t->channel,
+			    term_label(t, label, sizeof(label)));
 		return;
 	}
 	if (u->nqueue == DECK_QUEUE) {
@@ -1623,15 +1683,18 @@ opened(uint32_t id, struct user *u, struct deck_request *r)
 	}
 	if ((p = calloc(1, sizeof(*p))) == NULL)
 		fatal(NULL);
-	/* its label: the lowest number none of u's terminals has */
-	for (n = 1; n <= DECK_TERMINALS; n++) {
+	/* label an nsh with the lowest free number, a console with its VM */
+	for (n = 1; r->vm[0] == '\0' && n <= DECK_TERMINALS; n++) {
 		TAILQ_FOREACH(o, &u->terms, entry)
 			if (o->n == n)
 				break;
 		if (o == NULL)
 			break;
 	}
-	t->n = n;
+	t->n = r->vm[0] == '\0' ? n : 0;
+	strlcpy(t->vm, r->vm, sizeof(t->vm));
+	t->vmid = r->vmid;
+	t->start = r->start;
 	t->rtable = r->n;
 	t->rows = r->rows;
 	t->cols = r->cols;
@@ -1645,8 +1708,8 @@ opened(uint32_t id, struct user *u, struct deck_request *r)
 	p->r = *r;
 	TAILQ_INSERT_TAIL(&u->queue, p, entry);
 	u->nqueue++;
-	reply(id, 200, "{\"ok\":true,\"channel\":%u,\"label\":\"nsh %d\"}",
-	    t->channel, t->n);
+	reply(id, 200, "{\"ok\":true,\"channel\":%u,\"label\":\"%s\"}",
+	    t->channel, term_label(t, label, sizeof(label)));
 	next(u);
 }
 
@@ -1708,7 +1771,8 @@ consoles(uint32_t id, struct user *u, struct deck_request *r)
 		for (i = 0; i < nseen && seen[i] != t->channel; i++)
 			;
 		if (t->lastev > r->last && (i == nseen || skip[i])) {
-			term_end(u, t, "output lost while the page was away");
+			term_end(u, t, "lost",
+			    "output lost while the page was away");
 			continue;
 		}
 		if (t->state != TS_RESERVED)
@@ -1878,7 +1942,7 @@ closed(uint32_t id, struct user *u, struct deck_request *r)
 		return;
 	}
 	if (t != NULL)
-		term_end(u, t, "closed");
+		term_end(u, t, "closed", "closed");
 	reply(id, 200, "{\"ok\":true}");
 }
 
@@ -1906,7 +1970,10 @@ term_named(struct user *u, struct deck_request *r)
 	return (t);
 }
 
-/* nshd's answer to the open on channel: run the terminal, or end it */
+/*
+ * nshd's answer to the open on channel: run the terminal, or end it; a
+ * console's page first gets what nshd printed of the VM's start.
+ */
 static void
 term_started(struct user *u, uint32_t channel, int32_t status)
 {
@@ -1920,28 +1987,96 @@ term_started(struct user *u, uint32_t channel, int32_t status)
 		    strndup(u->out, u->outlen) :
 		    strdup("nshd gave no terminal")) == NULL)
 			fatal(NULL);
-		term_end(u, t, why);
+		term_end(u, t, term_reason(t, status), why);
 		free(why);
 		return;
 	}
 	if (fcntl(t->pty, F_SETFL, O_NONBLOCK) == -1)
 		fatal("fcntl");
+	if (t->vm[0] != '\0' && u->outlen > 0)
+		term_said(t, u->out, u->outlen);
+	if (t->vm[0] != '\0')
+		log_info("%s attached to VM %s's console", u->name, t->vm);
 	t->state = TS_RUNS;
 	if (t->page->stream != 0)
 		term_ready(t);
 }
 
-/* t is running and followed: send "ready" and read t */
+/* the reason word for t's failed open, by nshd's status */
+static const char *
+term_reason(struct terminal *t, int32_t status)
+{
+	if (status == 0)
+		return ("failed");
+	if (t->vm[0] != '\0')
+		switch (status) {
+		case NSHD_CONSOLE_BUSY:
+			return ("busy");
+		case NSHD_CONSOLE_DENIED:
+			return ("denied");
+		case NSHD_CONSOLE_UNAVAILABLE:
+			return ("unavailable");
+		case NSHD_CONSOLE_STOPPED:
+			return ("stopped");
+		case NSHD_CONSOLE_STALE:
+			return ("stale");
+		}
+	return ("refused");
+}
+
+/* keep s, what nshd printed of t's VM start, for t's page, in CR LF lines */
+static void
+term_said(struct terminal *t, const char *s, size_t len)
+{
+	size_t	 i, n = 0;
+
+	if ((t->said = reallocarray(NULL, len, 2)) == NULL)
+		fatal(NULL);
+	for (i = 0; i < len; i++) {
+		if (s[i] == '\n' && (i == 0 || s[i - 1] != '\r'))
+			t->said[n++] = '\r';
+		t->said[n++] = s[i];
+	}
+	t->saidlen = n;
+}
+
+/* t is running and followed: send "ready", any start output, and read t */
 static void
 term_ready(struct terminal *t)
 {
 	struct jbuf	 j = { NULL, 0, 0 };
+	char		 label[DECK_LABEL];
+	size_t		 off, n;
 
-	j_fmt(&j, "event: ready\ndata: {\"channel\":%u,\"label\":\"nsh %d\","
-	    "\"rtable\":%d}\n\n", t->channel, t->n, t->rtable);
+	j_fmt(&j, "event: ready\ndata: {\"channel\":%u,\"label\":\"%s\","
+	    "\"kind\":\"%s\",\"controls\":[%s],\"rtable\":%d}\n\n",
+	    t->channel, term_label(t, label, sizeof(label)),
+	    t->vm[0] != '\0' ? "vm-serial" : "nsh",
+	    t->vm[0] != '\0' ? "\"break\"" : "\"resize\"", t->rtable);
 	t->sent += page_send(t->page, t, &j);
 	t->announced = 1;
+	for (off = 0; off < t->saidlen; off += n) {
+		n = t->saidlen - off < DECK_PTY ? t->saidlen - off : DECK_PTY;
+		term_out(t, (unsigned char *)t->said + off, n);
+	}
+	free(t->said);
+	t->said = NULL;
+	t->saidlen = 0;
 	term_event(t);
+}
+
+/*
+ * t's label in buf, len >= DECK_LABEL: nsh n, or its VM's name; safe in
+ * JSON, as sessions_front() admits only DECK_VMCHARS in the name
+ */
+static const char *
+term_label(struct terminal *t, char *buf, size_t len)
+{
+	if (t->vm[0] != '\0')
+		snprintf(buf, len, "%s \302\267 console", t->vm);
+	else
+		snprintf(buf, len, "nsh %d", t->n);
+	return (buf);
 }
 
 /* t not opened, or not followed, in time: end it */
@@ -1950,51 +2085,105 @@ term_unfollowed(int fd, short event, void *arg)
 {
 	struct terminal	*t = arg;
 
-	term_end(t->u, t, t->state == TS_RESERVED ? "not opened in time" :
+	term_end(t->u, t, "unfollowed", t->state == TS_RESERVED ?
+	    "not opened in time" :
 	    "the page did not connect in time");
 }
 
-/* relay between nsh and t's page */
+/*
+ * relay between nsh, or a console's relay (NSHD_RELAY_*), and t's page
+ */
 static void
 term_io(int fd, short event, void *arg)
 {
 	struct terminal	*t = arg;
 	struct user	*u = t->u;
 	unsigned char	 buf[DECK_PTY];
-	char		 b64[DECK_PTY / 3 * 4 + 1];
-	struct jbuf	 j = { NULL, 0, 0 };
+	const char	*ended;
+	size_t		 len;
 	ssize_t		 n;
 
+	ended = t->vm[0] != '\0' ? "the VM's console ended" : "nsh ended";
 	t->events = 0;
 	if (event & EV_WRITE) {
-		if ((n = write(t->pty, t->typed, t->typedlen)) == -1 &&
-		    errno != EAGAIN && errno != EINTR) {
-			term_end(u, t, "nsh ended");
+		/* what was typed, up to a pending BREAK */
+		len = t->brkat != -1 ? (size_t)t->brkat : t->typedlen;
+		n = 0;
+		if (len > 0 && (n = t->vm[0] != '\0' ? term_relay(t,
+		    NSHD_RELAY_DATA, t->typed, len) : write(t->pty, t->typed,
+		    len)) == -1 && errno != EAGAIN && errno != EINTR) {
+			term_end(u, t, "ended", ended);
 			return;
 		}
 		if (n > 0) {
 			memmove(t->typed, t->typed + n, t->typedlen - n);
 			t->typedlen -= n;
+			if (t->brkat != -1)
+				t->brkat -= n;
 		}
+		term_breakat(t);
 	}
 	if (event & EV_READ) {
-		/* nsh gone, its side of the pty with it */
+		/* nsh or the VM is gone */
 		if ((n = read(t->pty, buf, sizeof(buf))) == 0 ||
 		    (n == -1 && errno != EAGAIN && errno != EINTR)) {
-			term_end(u, t, "nsh ended");
+			term_end(u, t, "ended", ended);
 			return;
 		}
-		if (n > 0) {
-			if (b64_ntop(buf, n, b64, sizeof(b64)) == -1)
-				fatalx("%s: b64_ntop", __func__);
-			j_fmt(&j, "event: out\ndata: {\"channel\":%u,"
-			    "\"data\":\"", t->channel);
-			j_raw(&j, b64, strlen(b64));
-			J(&j, "\"}\n\n");
-			t->sent += page_send(t->page, t, &j);
+		if (n > 0 && t->vm[0] == '\0')
+			term_out(t, buf, n);
+		else if (n > 1 && buf[0] == NSHD_RELAY_DATA)
+			term_out(t, buf + 1, n - 1);
+		else if (n == 2 && buf[0] == NSHD_RELAY_END) {
+			/* nshd ended it, or the VM stopped */
+			term_end(u, t, term_reason(t, buf[1]),
+			    buf[1] == NSHD_CONSOLE_DENIED ? "% Not allowed: "
+			    "your login class no longer allows this console" :
+			    ended);
+			return;
+		} else if (n > 0) {
+			term_end(u, t, "ended", "the console's relay sent what "
+			    "nshdeck cannot read");
+			return;
 		}
 	}
 	term_event(t);
+}
+
+/*
+ * len bytes of buf, NSHD_RELAY_MAX at most, to console t's relay as a
+ * packet of type: the bytes sent, or -1
+ */
+static ssize_t
+term_relay(struct terminal *t, int type, const u_char *buf, size_t len)
+{
+	u_char	 p[1 + NSHD_RELAY_MAX];
+	ssize_t	 n;
+
+	if (len > NSHD_RELAY_MAX)
+		len = NSHD_RELAY_MAX;
+	p[0] = type;
+	if (len > 0)
+		memcpy(p + 1, buf, len);
+	if ((n = send(t->pty, p, len + 1, 0)) == -1)
+		return (-1);
+	return (n - 1);
+}
+
+/* send n bytes of output, at most DECK_PTY, to t's page in base64 */
+static void
+term_out(struct terminal *t, const unsigned char *buf, size_t n)
+{
+	char		 b64[DECK_PTY / 3 * 4 + 1];
+	struct jbuf	 j = { NULL, 0, 0 };
+
+	if (b64_ntop(buf, n, b64, sizeof(b64)) == -1)
+		fatalx("%s: b64_ntop", __func__);
+	j_fmt(&j, "event: out\ndata: {\"channel\":%u,\"data\":\"",
+	    t->channel);
+	j_raw(&j, b64, strlen(b64));
+	J(&j, "\"}\n\n");
+	t->sent += page_send(t->page, t, &j);
 }
 
 /* watch t's pty: read while followed and within DECK_CWINDOW, write if typed */
@@ -2007,7 +2196,8 @@ term_event(struct terminal *t)
 		return;
 	if (t->page->stream != 0 && t->sent < DECK_CWINDOW)
 		events |= EV_READ;
-	if (t->typedlen > 0)
+	/* write typed bytes, or a BREAK due, unless a BREAK is on */
+	if (!t->breaking && (t->typedlen > 0 || t->brkat == 0))
 		events |= EV_WRITE;
 	if (t->events != 0)
 		event_del(&t->ev);
@@ -2018,9 +2208,13 @@ term_event(struct terminal *t)
 	event_add(&t->ev, NULL);
 }
 
-/* end t, telling its page why, and close its pty, ending nsh */
+/*
+ * End t, telling its page reason and why, and close its pty, ending nsh
+ * or freeing the VM's console.
+ */
 static void
-term_end(struct user *u, struct terminal *t, const char *why)
+term_end(struct user *u, struct terminal *t, const char *reason,
+    const char *why)
 {
 	struct jbuf	 j = { NULL, 0, 0 };
 	struct pending	*p;
@@ -2034,13 +2228,19 @@ term_end(struct user *u, struct terminal *t, const char *why)
 			pending_free(p);
 			break;
 		}
-	j_fmt(&j, "event: end\ndata: {\"channel\":%u,\"text\":", t->channel);
+	j_fmt(&j, "event: end\ndata: {\"channel\":%u,\"reason\":\"%s\","
+	    "\"text\":", t->channel, reason);
 	j_str(&j, why, strlen(why));
 	J(&j, "}\n\n");
 	page_send(pg, t, &j);
 	evtimer_del(&t->follow);
 	if (t->events != 0)
 		event_del(&t->ev);
+	if (t->vm[0] != '\0' && t->state == TS_RUNS)
+		log_info("%s left VM %s's console: %s", u->name, t->vm, why);
+	/* its relay ends a BREAK with the console */
+	if (t->breaking)
+		evtimer_del(&t->brk);
 	if (t->pty != -1)
 		close(t->pty);
 	TAILQ_REMOVE(&u->terms, t, entry);
@@ -2048,6 +2248,7 @@ term_end(struct user *u, struct terminal *t, const char *why)
 	if (t->typed != NULL)
 		explicit_bzero(t->typed, t->typedlen);
 	free(t->typed);
+	free(t->said);
 	explicit_bzero(t, sizeof(*t));
 	free(t);
 	pg->nterms--;
@@ -2081,9 +2282,15 @@ typed(uint32_t id, struct user *u, struct deck_request *r)
 		    "more than %d bytes\"}", DECK_FRAME);
 		return;
 	}
+	if (r->control == DECK_CTL_BREAK && (t->vm[0] == '\0' || len > 0)) {
+		explicit_bzero(buf, sizeof(buf));
+		reply(id, 400, "{\"error\":\"a BREAK is for a console, in a "
+		    "frame of its own\"}");
+		return;
+	}
 	if (r->seq == t->seq && len == t->lastlen &&
 	    memcmp(buf, t->last, len) == 0 && r->rows == t->lastrows &&
-	    r->cols == t->lastcols) {
+	    r->cols == t->lastcols && r->control == t->lastcontrol) {
 		explicit_bzero(buf, sizeof(buf));
 		reply(id, 200, "{\"ok\":true,\"ack\":%d}", t->seq);
 		return;
@@ -2095,12 +2302,22 @@ typed(uint32_t id, struct user *u, struct deck_request *r)
 		    "sequence" : "a frame out of its sequence", t->seq);
 		return;
 	}
+	/* one BREAK at a time */
+	if (r->control == DECK_CTL_BREAK && (t->breaking || t->brkat != -1)) {
+		explicit_bzero(buf, sizeof(buf));
+		reply(id, 503, "{\"error\":\"a BREAK is in progress\","
+		    "\"ack\":%d}", t->seq);
+		return;
+	}
 	if (t->typedlen + len > DECK_TYPED) {
 		explicit_bzero(buf, sizeof(buf));
 		reply(id, 503, "{\"error\":\"nsh has not taken what was "
 		    "typed\",\"ack\":%d}", t->seq);
 		return;
 	}
+	/* send the BREAK once what precedes it is written */
+	if (r->control == DECK_CTL_BREAK)
+		t->brkat = t->typedlen;
 	if (len > 0) {
 		if ((p = realloc(t->typed, t->typedlen + len)) == NULL)
 			fatal(NULL);
@@ -2108,7 +2325,8 @@ typed(uint32_t id, struct user *u, struct deck_request *r)
 		memcpy(t->typed + t->typedlen, buf, len);
 		t->typedlen += len;
 	}
-	if (r->rows > 0 && r->cols > 0) {
+	/* a serial console has no window size */
+	if (r->rows > 0 && r->cols > 0 && t->vm[0] == '\0') {
 		memset(&ws, 0, sizeof(ws));
 		ws.ws_row = r->rows;
 		ws.ws_col = r->cols;
@@ -2120,9 +2338,44 @@ typed(uint32_t id, struct user *u, struct deck_request *r)
 	t->lastlen = len;
 	t->lastrows = r->rows;
 	t->lastcols = r->cols;
+	t->lastcontrol = r->control;
 	explicit_bzero(buf, sizeof(buf));
+	term_breakat(t);
 	term_event(t);
 	reply(id, 200, "{\"ok\":true,\"ack\":%d}", t->seq);
+}
+
+/*
+ * ask console t's relay for its BREAK, a second long, once what precedes
+ * it is sent; what follows waits that second
+ */
+static void
+term_breakat(struct terminal *t)
+{
+	struct timeval	 tv = { 1, 0 };
+
+	if (t->brkat != 0 || t->breaking)
+		return;
+	if (term_relay(t, NSHD_RELAY_BREAK, NULL, 0) == -1) {
+		/* the relay has no room: asked again once it has */
+		if (errno == EAGAIN || errno == EINTR)
+			return;
+		log_warn("%s: the console's BREAK", t->u->name);
+	}
+	t->brkat = -1;
+	t->breaking = 1;
+	evtimer_add(&t->brk, &tv);
+}
+
+/* console t's BREAK has had its second */
+static void
+term_unbreak(int fd, short event, void *arg)
+{
+	struct terminal	*t = arg;
+
+	t->breaking = 0;
+	/* now send what came after it */
+	term_event(t);
 }
 
 /* front's client for id is gone: its request, waiting or answered */
@@ -2560,7 +2813,7 @@ user_free(struct user *u)
 	size_t		 i;
 
 	while (!TAILQ_EMPTY(&u->terms))
-		term_end(u, TAILQ_FIRST(&u->terms), "logged out");
+		term_end(u, TAILQ_FIRST(&u->terms), "logout", "logged out");
 	while ((pg = TAILQ_FIRST(&u->pages)) != NULL) {
 		if (pg->stream != 0)
 			pipe_compose(&tofront, DECK_END, pg->stream, -1, NULL,

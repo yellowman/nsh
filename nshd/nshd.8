@@ -218,8 +218,10 @@ stops, a configuration that reaches it afterwards comes without
 password hashes even if it asked before, a session in
 .Cm configure
 that lost admin may only leave, and a VM's console ends if its user
-lost view or console, because the console's session watches the user's
-permissions (see
+lost view or console.
+system ends a web session's console before the change runs, and gives
+the session no new console its new class would not allow; nsh ends its
+own console, as its session watches the user's permissions (see
 .Sx WATCHING ) .
 .Pp
 nsh opens a session before each program it runs and reads that
@@ -433,6 +435,10 @@ ask vmd in such a child, so vmd decides what that user may do: a name
 goes to vmd as a name, and digits as an id, as
 .Xr vmctl 8
 reads them.
+Given the VM's id as well, as
+.Cm vm start db id 2 ,
+the child first checks that vmd still calls VM 2 db, then asks for db
+by name on the same connection.
 vmd answers a pause or unpause to the client that started the VM, so
 the child asks for vmd's list of VMs instead, until it shows the VM
 paused, or no longer paused, for up to five seconds.
@@ -498,6 +504,37 @@ starts a shell, with
 .Fl T
 and the routing table the terminal is asked for, if it is asked for
 one.
+.Pp
+The session may also have a VM's console: a child of system opens the
+VM's tty as the user, as
+.Xr nsh 8 Ns 's
+.Cm vm console
+does, and relays it to the session; if the session asks, it first
+starts the VM, as
+.Cm vm start
+does.
+A VM already running is used; a start that fails otherwise refuses the
+console.
+The session names the VM by its id and its name, and the console is
+refused if vmd calls the VM of that id something else.
+The session has exclusive use of the tty until the console ends: when
+the VM stops, when the session closes it or ends, or when the user
+loses view or console.
+Then what the session typed and the VM has not read is dropped, a
+BREAK in progress ends, and the tty is closed.
+A console needs the view and console permissions, and a start also
+needs operate.
+A console that opens after the session has lost view or console is
+ended, and refused.
+On a VM guest,
+.Nm
+refuses a console, as it refuses vmd.
+A web session's
+.Cm show vmd status
+leaves out each VM's tty.
+.Pp
+system logs each VM console it gives or refuses, and its end, and each
+VM operation, with the user it is for.
 .Sh WATCHING
 A session with view may watch commits,
 .Cm configure exclusive ,
@@ -513,8 +550,10 @@ its last 64 if the watch asks for more of its past, as
 .Xr nshdeck 8
 does.
 A session may also watch its own permissions, as nsh does while it
-runs a VM's console: config sends them when the watch begins, and again
-each time a commit or rollback lowers them.
+runs a VM's console, and as
+.Xr nshdeck 8
+does for each user logged in: config sends them when the watch begins,
+and again each time a commit or rollback lowers them.
 .Sh FAILURE
 Nothing is started again.
 .Bl -tag -width Ds

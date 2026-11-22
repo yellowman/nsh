@@ -119,6 +119,12 @@ struct nshd_systerm {
 	struct nshd_terminal	size;
 };
 
+/* config to system: a VM's console, and the session that asked it */
+struct nshd_sysconsole {
+	struct nshd_whose	whose;
+	struct nshd_console	con;
+};
+
 /* system to config: the user a web session logged in as */
 struct nshd_logged {
 	uint32_t	uid;
@@ -482,7 +488,10 @@ enum nshd_procmsg {
 	IMSG_FRONT_EDITS = 60,
 	/* frontend to config: a show and an operation, as it parsed them */
 	IMSG_FRONT_SHOW = 61,	/* nshd_frontshow; answered as a SHOW is */
-	IMSG_FRONT_OP = 62	/* nshd_sysop; answered as an OP is */
+	IMSG_FRONT_OP = 62,	/* nshd_sysop; answered as an OP is */
+
+	/* config to system: nshd_sysconsole; output, a socket, SYS_END */
+	IMSG_SYS_CONSOLE = 64
 };
 
 struct imsgev {

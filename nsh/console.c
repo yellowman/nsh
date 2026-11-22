@@ -17,15 +17,14 @@
 /*
  * vm console VM and vm start VM console: nsh's terminal on a VM's serial
  * console, with cu(1)'s escapes. nsh opens the tty that show vmd status
- * names, as the user, holds it exclusively and locks it, then checks the VM
- * again. Each attach and leave is logged. The console ends if the login
- * class loses view or console, or if nsh's session with nshd ends.
+ * names, as the user, holds it exclusively and locks it (lib/vmconsole.c),
+ * then checks the VM again. Each attach and leave is logged. The console
+ * ends if the login class loses view or console, or if nsh's session with
+ * nshd ends.
  */
 
 #include <sys/types.h>
-#include <sys/file.h>
 #include <sys/ioctl.h>
-#include <sys/stat.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -46,22 +45,13 @@
 #include "showfacts.h"
 #include "nshcmds.h"
 #include "nshd.h"
+#include "vmconsole.h"
 
-#define CONSOLE_SPEED	115200		/* as vmctl runs cu */
 #define CONSOLE_ESCAPE	'~'
 #define CONSOLE_OUT	4096		/* max bytes queued, each way */
 
 /* line state, for escapes */
 enum { ST_NONE, ST_NEWLINE, ST_ESCAPE };
-
-/* a console's VM, from show vmd status */
-struct console_vm {
-	char		name[VM_NAMELEN];
-	char		tty[PATH_MAX];	/* its tty, if running */
-	uint64_t	id;
-	uint64_t	pid;		/* its pid, if running */
-	int		found;
-};
 
 /* bytes queued: typed ones for the VM, or the VM's for the terminal */
 struct console_out {
@@ -69,11 +59,7 @@ struct console_out {
 	size_t		len;
 };
 
-static void	console_record(void *, const struct facts_template *,
-		    const struct facts_value *);
 static int	console_find(char *, struct console_vm *);
-static int	console_open(struct console_vm *);
-static int	console_same(struct console_vm *, struct console_vm *, int);
 static void	console_log(const char *, struct console_vm *);
 static int	console_relay(int, struct console_vm *, struct imsgbuf *,
 		    const sigset_t *, int *);
@@ -142,7 +128,7 @@ vm_console(char *vm, int start)
 		printf("%% VM %s is not running\n", c.name);
 		goto done;
 	}
-	if ((fd = console_open(&c)) == -1)
+	if ((fd = console_open(&c, NULL)) == -1)
 		goto done;
 	/* recheck with vmd that the tty is still the VM's */
 	if (console_find(vm, &again) == -1)
@@ -181,37 +167,6 @@ console_sig(int sig)
 {
 }
 
-/* show vmd status: copy a VM record into c, print a message record */
-static void
-console_record(void *arg, const struct facts_template *t,
-    const struct facts_value *v)
-{
-	struct console_vm	 *c = arg;
-	const struct facts_value *f;
-	int			  map[FACTS_FIELDS];
-
-	if (strcmp(t->kind, kind_message.name) == 0) {
-		facts_bind(t, &kind_message, map);
-		if ((f = facts_get(v, map, MSG_TEXT, FACT_STRING)) != NULL)
-			printf("%.*s", (int)f->v.str.len, f->v.str.s);
-		return;
-	}
-	if (strcmp(t->kind, kind_vm.name) != 0)
-		return;
-	facts_bind(t, &kind_vm, map);
-	c->found++;
-	if ((f = facts_get(v, map, VM_ID, FACT_U64)) != NULL)
-		c->id = f->v.u;
-	if ((f = facts_get(v, map, VM_PID, FACT_U64)) != NULL)
-		c->pid = f->v.u;
-	if ((f = facts_get(v, map, VM_NAME, FACT_STRING)) != NULL)
-		snprintf(c->name, sizeof(c->name), "%.*s", (int)f->v.str.len,
-		    f->v.str.s);
-	if ((f = facts_get(v, map, VM_TTY, FACT_STRING)) != NULL)
-		snprintf(c->tty, sizeof(c->tty), "%.*s", (int)f->v.str.len,
-		    f->v.str.s);
-}
-
 /* look up vm in show vmd status into c; -1 after printing why */
 static int
 console_find(char *vm, struct console_vm *c)
@@ -234,70 +189,6 @@ console_find(char *vm, struct console_vm *c)
 		return (-1);
 	}
 	return (r == 1 && c->found == 1 ? 0 : -1);
-}
-
-/* open, lock and set c's tty as cu does: the fd, or -1 after printing why */
-static int
-console_open(struct console_vm *c)
-{
-	struct termios	 tio;
-	int		 fd;
-
-	if ((fd = open(c->tty, O_RDWR | O_NONBLOCK | O_NOCTTY)) == -1) {
-		if (errno == EBUSY)
-			printf("%% VM %s's console is in use\n", c->name);
-		else
-			printf("%% VM %s's console: %s\n", c->name,
-			    strerror(errno));
-		return (-1);
-	}
-	if (!isatty(fd)) {
-		printf("%% VM %s's console is not a tty\n", c->name);
-		close(fd);
-		return (-1);
-	}
-	if (flock(fd, LOCK_EX | LOCK_NB) == -1) {
-		if (errno == EWOULDBLOCK)
-			printf("%% VM %s's console is in use by nsh or "
-			    "nshdeck\n", c->name);
-		else
-			printf("%% VM %s's console: %s\n", c->name,
-			    strerror(errno));
-		close(fd);
-		return (-1);
-	}
-	if (ioctl(fd, TIOCEXCL) == -1 || tcgetattr(fd, &tio) == -1) {
-		printf("%% VM %s's console: %s\n", c->name, strerror(errno));
-		close(fd);
-		return (-1);
-	}
-	tio.c_iflag &= ~(ISTRIP | ICRNL);
-	tio.c_oflag &= ~OPOST;
-	tio.c_lflag &= ~(ICANON | ISIG | IEXTEN | ECHO);
-	/* no CLOCAL, so the console ends when the VM stops */
-	tio.c_cflag &= ~(CSIZE | PARENB | CLOCAL);
-	tio.c_cflag |= CREAD | CS8;
-	tio.c_cc[VMIN] = 1;
-	tio.c_cc[VTIME] = 0;
-	cfsetspeed(&tio, CONSOLE_SPEED);
-	if (tcsetattr(fd, TCSAFLUSH, &tio) == -1) {
-		printf("%% VM %s's console: %s\n", c->name, strerror(errno));
-		close(fd);
-		return (-1);
-	}
-	return (fd);
-}
-
-/* 1 if b, found again, is still a and its tty still names fd's device */
-static int
-console_same(struct console_vm *a, struct console_vm *b, int fd)
-{
-	struct stat	 sa, sb;
-
-	return (b->found == 1 && a->id == b->id && a->pid == b->pid &&
-	    strcmp(a->tty, b->tty) == 0 && fstat(fd, &sa) == 0 &&
-	    stat(b->tty, &sb) == 0 && S_ISCHR(sa.st_mode) &&
-	    sa.st_rdev == sb.st_rdev);
 }
 
 /* syslog the user's action, did, on c's console */

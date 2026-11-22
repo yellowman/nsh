@@ -231,6 +231,28 @@ It also lists each of the last ten saved configurations that changed
 the daemon, with what each changed, and shows the daemon's live
 operations.
 .Pp
+For
+.Xr vmd 8 ,
+it also lists the VMs that
+.Cm show vmd status
+lists, each with its state, the state of its console tab in this page,
+and what the user may do to it in that state.
+Start, Stop, Pause and Unpause run
+.Xr nsh 8 Ns 's
+.Cm vm
+command as operations: they are shown with the operate permission, and
+each is confirmed before it runs.
+Each names the VM by its id and its name, as in
+.Cm vm start db id 2 :
+.Nm nshd
+refuses the operation if vmd no longer calls VM 2 db, and otherwise
+asks vmd for db by name.
+Console, shown with the view and console permissions, opens the VM's
+console in a terminal tab, and names the VM the same way.
+Start with console, for a stopped VM, starts the VM first, so the tab
+shows the VM booting.
+Look again lists the VMs again.
+.Pp
 Some daemons have an editor, in tabs, which reads the rules' text and
 writes changes back into it.
 Its last tab shows the whole text: Rules for pf, Config for the
@@ -299,6 +321,19 @@ ends a tab's nsh and closes the tab.
 Each nsh runs, and keeps what it wrote, while another is shown.
 A tab whose nsh has ended keeps what it wrote, and Connect starts
 another nsh in it.
+.Pp
+A VM's console has a tab of its own, named for the VM, such as
+.Dq db \(pc console ,
+whose terminal is the VM's serial console instead of an nsh.
+A page has at most one such tab for each VM: Console selects it, and
+opens the console again if it has ended.
+What is typed goes to the VM unchanged, with no escapes.
+Break sends the VM a BREAK for a second, as
+.Xr cu 1 Ns 's
+.Ic ~#
+does, after whatever was typed before it.
+When the VM stops, the console ends; Connect opens it again, and
+Start, shown with the operate permission, starts the VM first.
 .Ss The strip
 Has Compare, Validate and Commit, which show the changes, run
 .Cm commit check ,
@@ -555,7 +590,9 @@ notices and the lines of each log named, starting from its last lines.
 The notices report commits, lines committed in configure terminal,
 unconfirmed commits and their rollbacks,
 .Cm configure exclusive
-entered and left, and changes to interfaces and routes.
+entered and left, changes to interfaces and routes, and the user's new
+permissions when a commit or rollback that changes login users or
+classes lowers them.
 authlog needs the admin permission.
 A comment is written to the stream every 30 seconds, so that
 .Xr httpd 8
@@ -603,6 +640,42 @@ and
 .Dq nsh 1
 to
 .Dq nsh 4 .
+.Pp
+With
+.Ar vm ,
+a VM's name, and
+.Ar id ,
+its id, and without
+.Ar rtable ,
+the terminal is that VM's serial console instead of an nsh:
+.Nm nshd
+opens the VM's tty as the user, as
+.Xr nsh 8 Ns 's
+.Cm vm console
+does, and relays it to
+.Nm ;
+with
+.Ar start
+1, it first starts the VM, as
+.Cm vm start
+does.
+.Nm nshd
+looks the VM up by its id, and refuses the console if vmd calls it
+something else.
+What
+.Nm nshd
+prints while starting the VM comes before the console's output.
+Its label is the VM's name and
+.Dq console ,
+such as
+.Dq db \(pc console .
+The console has exclusive use of the VM's tty until it ends.
+It needs the view and console permissions, and a start also needs
+operate.
+.Nm
+logs the user who attached to a VM's console, and when the console
+ended.
+.Pp
 The same open again is answered the same way, and starts nothing; with
 other fields, it is refused with 409.
 An open of a channel never reserved, or reserved by another page, is
@@ -621,21 +694,72 @@ for all the page's terminals.
 Each event except attached has an id, its number among the page's
 events, and names its terminal by
 .Ar channel .
-A ready event, with
-.Ar label
-and
-.Ar rtable ,
-which is -1 for the user's own, comes once
+A ready event comes once
 .Xr nsh 8
-runs.
+runs or the console is open, with
+.Ar label ;
+.Ar kind ,
+.Dq nsh
+or
+.Dq vm-serial ;
+.Ar controls ,
+those the terminal takes,
+.Dq resize
+for an nsh and
+.Dq break
+for a console; and
+.Ar rtable ,
+which is -1 for the user's own table and for a console.
 Then out events carry
 .Ar data ,
 what
 .Xr nsh 8
-writes, in base64, as it arrives.
+or the console's VM writes, in base64, as it arrives.
 At the end, an end event has
 .Ar text ,
-which says why the terminal ended.
+which says why the terminal ended, and
+.Ar reason ,
+one word for why:
+.Dq ended
+when
+.Xr nsh 8
+or the console ends,
+.Dq closed
+when it is closed,
+.Dq lost
+when output was lost while the page was away,
+.Dq unfollowed
+when it was not opened, or its page had no stream, within 30 seconds,
+.Dq logout
+when the user logs out,
+.Dq failed
+when
+.Nm nshd
+accepted the open but sent no terminal, and
+.Dq refused
+when
+.Nm nshd
+refused it.
+For a console that
+.Nm nshd
+refused, the reason may instead be
+.Dq busy
+when its tty is in use,
+.Dq denied
+when the user lacks permission,
+.Dq unavailable
+when vmd does not answer or is not running, as on a VM guest,
+.Dq stopped
+when the VM is not running, and
+.Dq stale
+when vmd calls the VM of that id something else, or the VM changed
+while its console was opening.
+A running console also ends with
+.Dq denied
+when the login class loses view or console.
+.Nm nshd
+ends it then, even while the page reads nothing, and drops what was
+typed and has not reached the VM.
 A terminal is read only while fewer than 4 of its events wait for the
 browser, so the terminals take turns and nothing is dropped.
 .Pp
@@ -662,8 +786,8 @@ still learns how its last terminal ended.
 .Pp
 A terminal ends when
 .Xr nsh 8
-ends, when it is closed, when its page has had no stream for 30
-seconds, or when the user logs out.
+ends or a console's VM stops, when it is closed, when its page has had
+no stream for 30 seconds, or when the user logs out.
 .It Cm type
 POST, with
 .Ar page
@@ -673,14 +797,18 @@ the page's;
 .Ar seq ,
 the frame's sequence, from 1;
 .Ar data ,
-bytes typed in its terminal, up to 750, in base64; and
+bytes typed in its terminal, up to 750, in base64;
 .Ar rows
 and
 .Ar cols ,
-for its new size.
+for its new size; or, for a console,
+.Ar control
+set to
+.Dq break ,
+in a frame with no bytes.
 The frame after the last one taken is taken: its bytes are written to
 .Xr nsh 8
-as nsh reads it, and the answer has
+as nsh reads it, or to a console's VM, and the answer has
 .Ar ack ,
 its sequence.
 The last frame taken, sent again as it was, is answered the same way
@@ -691,6 +819,17 @@ says the last one taken.
 If more than 64 KB would then wait for nsh to read it, the frame is
 refused with 503 and none of it is taken, so that it can be sent
 again.
+A console has no size; a size sent to it is ignored.
+A break sends the VM a BREAK for a second, as
+.Xr cu 1 Ns 's
+.Ic ~#
+does, once the bytes of earlier frames are written:
+.Nm nshd
+sets the break on the VM's tty, and
+.Xr vmd 8
+passes it to the VM.
+The bytes of later frames wait until the second is over, and another
+break is refused with 503 until then.
 .It Cm close
 POST, with
 .Ar page

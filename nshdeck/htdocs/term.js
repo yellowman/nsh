@@ -2,6 +2,9 @@
  * term.js: nsh terminals in tabs (xterm.js), over nshdeck(8)'s reserve,
  * open, consoles, type and close. Output comes on the page's one
  * consoles stream; typed frames go one at a time, resent until taken.
+ *
+ * A VM's console tab (tconsole()) relays the VM's tty in place of nsh;
+ * Break sends a BREAK while connected, in order with what is typed.
  */
 "use strict";
 
@@ -27,6 +30,11 @@ function tshow() {
 	$("term-led").className = "led " + (t === null ? "off" : t.led);
 	$("term-connect").disabled = t === null || t.live || t.opening;
 	$("term-end").disabled = t === null || !t.live;
+	/* console tabs: Break while running; Start while not, with operate */
+	$("term-break").hidden = t === null || !t.runs ||
+	    t.controls.indexOf("break") === -1;
+	$("term-start").hidden = t === null || t.vm === null || t.live ||
+	    t.opening || granted.indexOf("operate") === -1;
 }
 
 /* tab t's state, in words, and its light */
@@ -49,7 +57,15 @@ function tsend(t) {
 	if (t.frame !== null || !t.runs ||
 	    (t.typed.length === 0 && t.size === null))
 		return;
-	while (t.typed.length > 0 && n < TFRAME) {
+	/* a control, such as a BREAK, is sent alone in its frame */
+	if (typeof t.typed[0] === "string") {
+		t.frame = { page: page, channel: t.channel, seq: t.seq + 1,
+		    data: "", control: t.typed.shift() };
+		tpost(t, t.frame);
+		return;
+	}
+	while (t.typed.length > 0 && typeof t.typed[0] !== "string" &&
+	    n < TFRAME) {
 		k = Math.min(t.typed[0].length, TFRAME - n);
 		b.set(t.typed[0].subarray(0, k), n);
 		n += k;
@@ -103,6 +119,12 @@ function tbytes(t, b) {
 	tsend(t);
 }
 
+/* queue control c ("break") after what tab t has typed */
+function tcontrol(t, c) {
+	t.typed.push(c);
+	tsend(t);
+}
+
 /*
  * Request name with fields, asked again as it was, as many as tries
  * times, if its answer was lost: an open asked again is answered as it
@@ -117,12 +139,20 @@ function tretry(name, fields, tries) {
 	});
 }
 
-/* make a tab, show it and open an nsh in it */
-function tnew() {
+/* make a tab, show it and open an nsh, or con.vm's console, in it */
+function tnew(con) {
 	var t = { n: ++tabsMade, live: false, channel: 0, runs: false,
 	    opening: false, closed: false, table: null, typed: [],
 	    size: null, seq: 0, frame: null, text: "", led: "off",
-	    label: "nsh" };
+	    label: "nsh", vm: null, vmid: 0, start: false, controls: [],
+	    reason: "" };
+
+	if (con && typeof con.vm === "string") {
+		t.vm = con.vm;
+		t.vmid = con.vmid;
+		t.start = !!con.start;
+		t.label = con.vm + " \u00b7 console";
+	}
 
 	t.tab = document.createElement("span");
 	t.tab.className = "ttab";
@@ -133,13 +163,13 @@ function tnew() {
 	t.pick.setAttribute("aria-controls", "tpanel-" + t.n);
 	t.dot = document.createElement("span");
 	t.name = document.createElement("span");
-	t.name.textContent = "nsh";
+	t.name.textContent = t.label;
 	t.pick.append(t.dot, t.name);
 	t.shut = document.createElement("button");
 	t.shut.type = "button";
 	t.shut.className = "tclose";
 	t.shut.textContent = "×";
-	t.shut.setAttribute("aria-label", "Close nsh");
+	t.shut.setAttribute("aria-label", "Close " + t.label);
 	t.tab.append(t.pick, t.shut);
 	$("term-tabs").append(t.tab);
 	t.panel = document.createElement("div");
@@ -221,13 +251,22 @@ function tconnect(t) {
 	t.size = null;
 	t.seq = 0;
 	t.frame = null;
-	/* nsh begins in the table the page is focused on, as nsh -T does */
-	t.table = table;
+	t.reason = "";
+	/* nsh begins in the focused table, like nsh -T; a console has none */
+	t.table = t.vm === null ? table : null;
 	fields = { page: page, rows: t.term.rows, cols: t.term.cols };
 	if (t.table !== null)
 		fields.rtable = t.table;
+	if (t.vm !== null) {
+		fields.vm = t.vm;
+		fields.id = t.vmid;
+		if (t.start)
+			fields.start = 1;
+		t.start = false;
+	}
 	t.opening = true;
-	tstate(t, "starting nsh", "warn");
+	tstate(t, t.vm === null ? "starting nsh" : "opening the console",
+	    "warn");
 	tretry("reserve", { page: page }, 3).then(function (j) {
 		if (j.ok && !t.closed) {
 			t.channel = fields.channel = j.channel;
@@ -243,6 +282,8 @@ function tconnect(t) {
 			tend(t, j.error);
 		else if (!t.closed && !j.ok)
 			tstate(t, j.error, "off");
+		else if (t === tab)
+			tshow();	/* it may already have ended */
 		tquiet();
 	}, function () {
 		t.opening = false;
@@ -283,6 +324,7 @@ function tconsoles() {
 		if (t === null)
 			return;
 		t.runs = true;
+		t.controls = Array.isArray(r.controls) ? r.controls : [];
 		t.label = r.label;
 		t.name.textContent = r.label;
 		t.shut.setAttribute("aria-label", "Close " + r.label);
@@ -306,8 +348,10 @@ function tconsoles() {
 		var r = JSON.parse(e.data), t = tchannel(r.channel);
 
 		delete closing[r.channel];
-		if (t !== null)
+		if (t !== null) {
+			t.reason = typeof r.reason === "string" ? r.reason : "";
 			tgone(t, r.text);
+		}
 	});
 	s.addEventListener("attached", function (e) {
 		var r = JSON.parse(e.data);
@@ -421,6 +465,45 @@ function tclose(t) {
 	tquiet();
 }
 
+/*
+ * show the console tab of VM vm, whose id is id, new or reopened,
+ * starting the VM if start. A reopened tab takes the id the list has now
+ */
+function tconsole(vm, id, start) {
+	var t = tabs.find(function (u) {
+		return u.vm === vm;
+	});
+
+	if (t === undefined)
+		tnew({ vm: vm, vmid: id, start: start });
+	else {
+		tselect(t);
+		if (!t.live && !t.opening) {
+			t.vmid = id;
+			t.start = !!start;
+			tconnect(t);
+		}
+	}
+	workspace("terminal");
+}
+
+/* VM vm's console on this page, in a few words, or "" */
+function tconsolestate(vm) {
+	var t = tabs.find(function (u) {
+		return u.vm === vm;
+	});
+
+	if (t === undefined)
+		return "";
+	if (t.runs)
+		return "console here";
+	if (t.live || t.opening)
+		return "console opening";
+	if (t.reason === "busy")
+		return "console in use";
+	return "";
+}
+
 /* the page's text size in pixels, which the terminals' follows */
 function termPx() {
 	return Math.round(parseFloat(getComputedStyle(document.documentElement)
@@ -456,6 +539,22 @@ document.addEventListener("DOMContentLoaded", function () {
 	$("term-end").addEventListener("click", function () {
 		if (tab !== null)
 			tend(tab, "disconnected");
+	});
+	/* Break queues a BREAK after what was typed */
+	$("term-break").addEventListener("click", function () {
+		var t = tab;
+
+		if (t === null || !t.runs || t.controls.indexOf("break") === -1)
+			return;
+		tcontrol(t, "break");
+		t.term.focus();
+	});
+	$("term-start").addEventListener("click", function () {
+		if (tab !== null && tab.vm !== null && !tab.live &&
+		    !tab.opening && granted.indexOf("operate") !== -1) {
+			tab.start = true;
+			tconnect(tab);
+		}
 	});
 	/* the arrow keys move between the tabs */
 	$("term-tabs").addEventListener("keydown", function (e) {

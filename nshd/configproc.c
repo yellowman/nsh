@@ -177,6 +177,7 @@ struct request {
 	int			 started;	/* system began the follow */
 	int			 stopped;	/* config stopped the follow */
 	int			 unread;	/* output since its last READ */
+	int			 withheld;	/* its console, withheld */
 };
 
 /* kinds of request, by what config does when one ends */
@@ -286,6 +287,7 @@ static void		 config_perms(struct request *, int32_t);
 static void		 config_login(uint32_t, struct nshd_login *);
 static void		 config_logged(struct request *, int32_t);
 static void		 config_pty(uint32_t, struct nshd_terminal *);
+static void		 config_console(uint32_t, struct nshd_console *);
 static void		 config_text(struct request *, int32_t);
 static int		 config_hides(struct session *);
 static int		 config_keeps(struct request *);
@@ -301,6 +303,7 @@ static void		 config_notice_to(uint32_t, int, uid_t, int,
 			    const char *, size_t);
 static struct request	*config_followed(struct session *, int);
 static void		 config_follow_end(struct request *, int32_t);
+static void		 config_answered(struct request *, int32_t);
 static void		 config_route(int, short, void *);
 static void		 config_routed(int, short, void *);
 static struct session	*config_private(uint32_t);
@@ -573,10 +576,11 @@ front_revoke(struct nshd_revoking *rv)
 			    "users or classes change", sp->id);
 			sp->perms &= rv->perms[i];
 			/*
-			 * nsh ends its console on this notice. Future
-			 * option: revoke(2) the VM's tty. vmd holds only the
-			 * master, so it survives, but vmctl console would end
-			 * too.
+			 * nsh ends its console on this notice; system has
+			 * ended the session's web consoles. Future option:
+			 * revoke(2) the VM's tty for nsh's too. vmd holds
+			 * only the master, so it survives, but vmctl console
+			 * would end too.
 			 */
 			if (sp->watch & NSHD_WATCH_PERMS)
 				config_notice_to(sp->id, NSHD_NOTICE_PERMS,
@@ -611,6 +615,7 @@ config_dispatch_front(int fd, short event, void *arg)
 	struct nshd_login	 lg;
 	struct nshd_watch	 w;
 	struct nshd_terminal	 tm;
+	struct nshd_console	 con;
 	uint32_t		 id, type;
 	int			 n, i;
 
@@ -746,6 +751,13 @@ config_dispatch_front(int fd, short event, void *arg)
 			    tm.rtable < -1 || tm.rtable > RT_TABLEID_MAX)
 				goto bad;
 			config_pty(id, &tm);
+			break;
+		case IMSG_CTL_CONSOLE:
+			if (imsg_get_data(&imsg, &con, sizeof(con)) == -1 ||
+			    memchr(con.vm, '\0', sizeof(con.vm)) == NULL ||
+			    con.id == 0 || (con.start != 0 && con.start != 1))
+				goto bad;
+			config_console(id, &con);
 			break;
 		case IMSG_CTL_COMMANDS:
 		case IMSG_CTL_NAMES:
@@ -883,8 +895,8 @@ config_dispatch_system(int fd, short event, void *arg)
 				config_text(r, res.status);
 			else if (r->kind == REQ_FOLLOW)
 				config_follow_end(r, res.status);
-			else if (session_find(r->session) != NULL)
-				config_answer(r->session, res.status, NULL);
+			else
+				config_answered(r, res.status);
 			request_free(r);
 			break;
 		case IMSG_SYS_NOTICE:
@@ -944,14 +956,23 @@ config_dispatch_system(int fd, short event, void *arg)
 			commit->begun = 1;
 			break;
 		case IMSG_SYS_TERMINAL:
-			/* a terminal's pty, before its request's end */
+		case IMSG_SYS_CONSOLE:
+			/* a pty or a console's socket, before its end */
 			if ((pty = imsg_get_fd(&imsg)) == -1 ||
 			    imsg_get_len(&imsg) != 0)
 				goto bad;
-			if (r == NULL || session_find(r->session) == NULL)
+			if (r == NULL || (sp = session_find(r->session)) ==
+			    NULL)
 				close(pty);
-			else if (front_fd(r->session, IMSG_CTL_TERMINAL,
-			    pty) == -1)
+			/* the session lost view or console while it opened */
+			else if (type == IMSG_SYS_CONSOLE && (sp->perms == -1 ||
+			    (sp->perms & NSHD_VIEW) == 0 ||
+			    (sp->perms & NSHD_CONSOLE) == 0)) {
+				close(pty);
+				r->withheld = 1;
+			} else if (front_fd(r->session,
+			    type == IMSG_SYS_TERMINAL ? IMSG_CTL_TERMINAL :
+			    IMSG_CTL_CONSOLE, pty) == -1)
 				fatal("%s", __func__);
 			break;
 		case IMSG_SESSION:
@@ -1547,6 +1568,44 @@ config_pty(uint32_t session, struct nshd_terminal *tm)
 }
 
 /*
+ * Ask system for VM con->vm's console. It needs view and console, and
+ * operate to start the VM.
+ */
+static void
+config_console(uint32_t session, struct nshd_console *con)
+{
+	struct nshd_sysconsole	 sc;
+	struct session		*sp;
+	struct request		*r;
+	const char		*lacks = NULL;
+
+	if ((sp = session_find(session)) == NULL) {
+		config_answer(session, 1, "%% nshd: hello first\n");
+		return;
+	}
+	if ((sp->perms & NSHD_VIEW) == 0)
+		lacks = "view";
+	else if (con->start && (sp->perms & NSHD_OPERATE) == 0)
+		lacks = "operate";
+	if (lacks != NULL) {
+		config_answer(session, NSHD_CONSOLE_DENIED, "%% Not allowed: "
+		    "your login class does not have the %s permission\n",
+		    lacks);
+		return;
+	}
+	if ((r = config_request(session, REQ_ANSWER)) == NULL) {
+		config_answer(session, 1, "%s", REQ_REFUSED);
+		return;
+	}
+	memset(&sc, 0, sizeof(sc));
+	sc.whose.session = session;
+	sc.con = *con;
+	if (link_compose(&links[SYSTEM], IMSG_SYS_CONSOLE, r->id, &sc,
+	    sizeof(sc)) == -1)
+		fatal("%s", __func__);
+}
+
+/*
  * A configuration's text from system ended: what config kept of it, for
  * a session that sees no password hash, with each taken out, and how it
  * went
@@ -1612,9 +1671,13 @@ config_may(uint32_t session, uint32_t type)
 	} else if (type == IMSG_FRONT_OP) {
 		need = NSHD_OPERATE;
 		name = "operate";
+	} else if (type == IMSG_CTL_CONSOLE) {
+		need = NSHD_CONSOLE;
+		name = "console";
 	}
 	if (sp->perms == -1 || (sp->perms & need) == 0) {
-		config_answer(session, 1, "%% Not allowed: your login class "
+		config_answer(session, type == IMSG_CTL_CONSOLE ?
+		    NSHD_CONSOLE_DENIED : 1, "%% Not allowed: your login class "
 		    "does not have the %s permission\n", name);
 		return (0);
 	}
@@ -1808,6 +1871,23 @@ config_followed(struct session *sp, int log)
 		    r->n == log && !r->stopped)
 			return (r);
 	return (NULL);
+}
+
+/* Pass on system's status; refuse a console whose socket was withheld */
+static void
+config_answered(struct request *r, int32_t status)
+{
+	struct session	*sp;
+
+	if ((sp = session_find(r->session)) == NULL)
+		return;
+	if (r->withheld)
+		config_answer(r->session, NSHD_CONSOLE_DENIED,
+		    "%% Not allowed: your login class no longer has the %s "
+		    "permission\n", sp->perms != -1 &&
+		    (sp->perms & NSHD_VIEW) ? "console" : "view");
+	else
+		config_answer(r->session, status, NULL);
 }
 
 /*

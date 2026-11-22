@@ -96,6 +96,7 @@ union frontend_request {
 	struct nshd_login	 login;
 	struct nshd_watch	 watch;
 	struct nshd_terminal	 terminal;
+	struct nshd_console	 console;
 };
 
 static void	frontend_dispatch_config(int, short, void *);
@@ -226,12 +227,13 @@ frontend_dispatch_config(int fd, short event, void *arg)
 				control_drop(client);
 			break;
 		case IMSG_CTL_TERMINAL:
-			/* a terminal's pty, before the request's end */
+		case IMSG_CTL_CONSOLE:
+			/* a pty or a VM's tty, before the request ends */
 			if ((pty = imsg_get_fd(&imsg)) == -1 ||
 			    imsg_get_len(&imsg) != 0) {
 				imsg_free(&imsg);
 				link_broken(&links[CONFIG], "sent a terminal "
-				    "not whole");
+				    "or a console not whole");
 				return;
 			}
 			if (control_pass(client, type, pty) == -1)
@@ -311,6 +313,7 @@ frontend_client(struct ctl_conn *c, struct imsg *imsg)
 		return (0);
 	case IMSG_CTL_LOGIN:
 	case IMSG_CTL_TERMINAL:
+	case IMSG_CTL_CONSOLE:
 		/* only the web configurator may send these */
 		if (!web_user || c->uid != web_uid)
 			return (-1);
@@ -756,6 +759,15 @@ frontend_whole(struct imsg *imsg, union frontend_request *r)
 		    r->terminal.cols < 1 || r->terminal.cols > NSHD_TERMSIZE)
 			return (-1);
 		return (sizeof(r->terminal));
+	case IMSG_CTL_CONSOLE:
+		/* a VM's id and name */
+		if (imsg_get_data(imsg, &r->console,
+		    sizeof(r->console)) == -1 || memchr(r->console.vm, '\0',
+		    sizeof(r->console.vm)) == NULL ||
+		    r->console.vm[0] == '\0' || r->console.id == 0 ||
+		    (r->console.start != 0 && r->console.start != 1))
+			return (-1);
+		return (sizeof(r->console));
 	}
 	return (-1);
 }

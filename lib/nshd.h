@@ -25,7 +25,7 @@
 #define NSHD_SOCKET	"/var/run/nshd.sock"	/* 0660, group nshadmin */
 #define NSHD_RO_SOCKET	"/var/run/nshd.ro.sock"	/* 0666 */
 
-#define NSHD_VERSION	14	/* protocol version of clients and nshd */
+#define NSHD_VERSION	15	/* protocol version of clients and nshd */
 #define NSHD_TEXT	8192	/* text in one message, at most */
 #define NSHD_WORDS	256	/* a show's words, at most */
 #define NSHD_LINE	1024	/* a line of configuration, with its NUL */
@@ -34,6 +34,7 @@
 #define NSHD_ROLLBACKS	50	/* configurations kept, ROLLBACKS */
 #define NSHD_CONFIRMMAX	1440	/* commit confirmed's minutes, CONFIRMMAX */
 #define NSHD_DAEMON	16	/* a daemon's name, with its NUL */
+#define NSHD_VMNAME	64	/* a VM's name, with its NUL, VM_NAMELEN */
 #define NSHD_RULES	(1024 * 1024)	/* a daemon's rules, at most */
 
 /* the permissions a session's login class gives it */
@@ -163,6 +164,34 @@ struct nshd_terminal {
 };
 
 /*
+ * The console of VM id, which vmd must still call vm, after vm start if
+ * start is 1: a relay, as the web login's user, holds the tty, and the
+ * answer passes a socket to it
+ */
+struct nshd_console {
+	char		vm[NSHD_VMNAME];
+	uint32_t	id;
+	int32_t		start;
+};
+
+/* a console's nonzero status: why there is none */
+#define NSHD_CONSOLE_FAILED	1	/* see nshd's output */
+#define NSHD_CONSOLE_BUSY	2	/* its tty is in use */
+#define NSHD_CONSOLE_DENIED	3	/* the user is not allowed */
+#define NSHD_CONSOLE_UNAVAILABLE 4	/* vmd down or not answering */
+#define NSHD_CONSOLE_STOPPED	5	/* no such VM, or not running */
+#define NSHD_CONSOLE_STALE	6	/* VM renamed, or changed in the open */
+
+/*
+ * The relay's socket is SOCK_SEQPACKET: each packet is a type, then at
+ * most NSHD_RELAY_MAX bytes
+ */
+#define NSHD_RELAY_MAX		1024
+#define NSHD_RELAY_DATA		1	/* the VM's bytes, or bytes typed */
+#define NSHD_RELAY_BREAK	2	/* a BREAK, after the bytes before it */
+#define NSHD_RELAY_END		3	/* the relay's: one NSHD_CONSOLE_* */
+
+/*
  * commit of the session's candidate; check asks for commit check, and
  * minutes for commit confirmed
  */
@@ -253,7 +282,10 @@ enum nshd_imsg {
 
 	/* a stage, as one request */
 	IMSG_CTL_STAGE = 56,	/* nshd_stage; output and STAGED, each line */
-	IMSG_CTL_STAGED = 57	/* nshd_staged, after the line's output */
+	IMSG_CTL_STAGED = 57,	/* nshd_staged, after the line's output */
+
+	/* on the read-write socket, from the web configurator */
+	IMSG_CTL_CONSOLE = 63	/* nshd_console; output, a socket, a result */
 };
 
 #endif /* NSHD_H */

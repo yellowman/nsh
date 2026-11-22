@@ -27,6 +27,7 @@ var packets = {};		/* each port's packets, at the last look */
 var chosen = -1;		/* the saved configuration History shows */
 var pending = null;		/* the operation that waits to be confirmed */
 var pendingOut = null;		/* where its output goes */
+var granted = [];		/* the logged-in user's permissions */
 var errs = [];			/* what nshd refused, the newest first */
 /*
  * The routing table the page is focused on, as nsh's rtable N, or null
@@ -1370,6 +1371,17 @@ function noticed(d) {
 		$("r-last").textContent = d.kind + " " + when + ", uid " +
 		    d.uid;
 	}
+	/* permissions lowered: ask whoami again, redraw */
+	if (d.kind === "perms")
+		ask("GET", "whoami").then(function (j) {
+			if (j.httpStatus !== 200)
+				return;
+			granted = j.perms;
+			access(j.user, j.perms);
+			tshow();
+			if (dinsp !== null)
+				dinspector();
+		});
 	/* interfaces or routes changed: asked again once they settle */
 	if ((d.kind === "links" || d.kind === "routes") && !document.hidden &&
 	    (!$("ws-overview").hidden || !$("ws-network").hidden)) {
@@ -1411,6 +1423,7 @@ function loggedIn(j) {
 	var n;
 
 	$("who").textContent = j.user;
+	granted = j.perms;
 	access(j.user, j.perms);
 	/*
 	 * into configure: the shared candidate, which needs admin, else a
