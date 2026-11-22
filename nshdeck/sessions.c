@@ -15,47 +15,12 @@
  */
 
 /*
- * session: the web users logged in, each with a connection to nshd and
- * a token, which the user's cookie carries. It trusts nothing front
- * sends.
- *
- * What front sends (sessions_front(), request())
- *	Checked whole: each message's size, each string's NUL, each
- *	number's range.
- *
- * A login (login(), logged(), failed())
- *	nshd checks the password. A token is 32 random bytes, in hex.
- *
- *	session counts failures by name and by address, an IPv6 address
- *	by its /64, and delays a name or an address that keeps failing.
- *	While nshd checks a login, another for the same name or from the
- *	same address is refused, so each failure is counted before the
- *	next try.
- *
- * Requests (ask(), answered())
- *	A user's requests go to nshd one at a time, on that user's
- *	connection. session writes each answer as JSON and never parses
- *	JSON. It stops reading nshd while front is DECK_WINDOW messages
- *	behind.
- *
- *	A show nshd's system does not answer is asked of nshd's show
- *	processes, on a connection of its own, as nsh does.
- *
- * Streams (noticed(), rewatch())
- *	A user's event streams get nshd's notices. A log's notices go
- *	only to the streams that follow that log. The last DECK_PAST
- *	bytes of each log the user follows are kept, and a stream that
- *	begins to follow it begins with them.
- *
- * A terminal (terminal(), term_io(), typed())
- *	nsh on a pty, which nshd starts as the user. It ends with its
- *	stream, with nsh, or with the login.
- *
- * Endings (logout(), sessions_idle())
- *	A user with no stream and no request for DECK_IDLE seconds is
- *	logged out, and so is one whose connection nshd closes. Logging
- *	out closes the connection, so nshd forgets the login and the
- *	user's candidate.
+ * session: the web users logged in, each with a connection to nshd and a
+ * token its cookie carries. It trusts nothing front sends, delays a name
+ * or address that keeps failing to log in, and checks one login per name
+ * or address at a time. A user's requests go to nshd one at a time, and
+ * session writes JSON but never parses it. A page's terminals, nsh on
+ * ptys, share one stream, which resumes from the last DECK_REPLAY bytes.
  */
 
 #include <sys/types.h>
@@ -100,8 +65,12 @@
 #define DECK_TYPED	(64 * 1024)	/* what was typed to a terminal, */
 					/* not yet written to it, at most */
 #define DECK_FOLLOW	30		/* seconds a terminal waits for its */
-					/* open, then its stream, before it */
-					/* ends */
+					/* open, then its page's stream, */
+					/* before it ends */
+#define DECK_PAGES	DECK_TERMINALS	/* a user's pages, at most */
+#define DECK_CWINDOW	(DECK_WINDOW / DECK_TERMINALS)	/* a terminal's */
+					/* events front has not written */
+#define DECK_REPLAY	(128 * 1024)	/* a page's events kept, at most */
 #define DECK_FRAME	750		/* a frame's bytes typed, at most: */
 					/* 1000 characters of base64 */
 #define DECK_PAST	(64 * 1024)	/* a log's text kept for a new */
@@ -150,21 +119,42 @@ struct past {
 	size_t			 len;
 };
 
-/*
- * how far a terminal is: reserved, asked of nshd, running, or ended
- * unfollowed
- */
-enum { TS_RESERVED, TS_ASKED, TS_RUNS, TS_ENDED };
+/* a terminal's state */
+enum { TS_RESERVED, TS_ASKED, TS_RUNS };
 
-/*
- * a terminal of a user's: its channel, which no other of the login's
- * ever has, and the stream that follows it
- */
+/* a page's event, kept for replay */
+struct replay {
+	TAILQ_ENTRY(replay)	 entry;
+	int64_t			 id;
+	uint32_t		 channel;	/* its terminal's */
+	int64_t			 prev;		/* the terminal's prior */
+						/* event, or 0 */
+	size_t			 len;
+	char			 text[];
+};
+
+/* a user's page, by the name it chose, and its terminals' events */
+struct page {
+	TAILQ_ENTRY(page)	 entry;
+	struct user		*u;
+	char			 name[DECK_PAGE + 1];
+	uint32_t		 stream;	/* its stream's id, or 0 */
+	int64_t			 seq;		/* its last event's number */
+	TAILQ_HEAD(, replay)	 replay;
+	size_t			 replaylen;
+	int			 nterms;
+	struct event		 idle;		/* forgets it once it has */
+						/* no stream or terminal */
+};
+
+/* a user's terminal, on a channel never reused within the login */
 struct terminal {
 	TAILQ_ENTRY(terminal)	 entry;
 	struct user		*u;
 	uint32_t		 channel;
-	uint32_t		 id;		/* id of its stream, or 0 */
+	struct page		*page;
+	int			 announced;	/* "ready" sent */
+	int64_t			 lastev;	/* its last event, or 0 */
 	int			 n;		/* its label's number, nsh n */
 	int			 rtable;	/* nsh's first table, or -1 */
 	int32_t			 rows;		/* its open's size */
@@ -174,10 +164,10 @@ struct terminal {
 	struct event		 ev;
 	short			 events;
 	struct event		 follow;	/* ends it, if not followed */
-	int			 sent;		/* messages front has not written */
+	int			 sent;		/* events front has not */
+						/* written */
 	char			*typed;		/* not yet written to nsh */
 	size_t			 typedlen;
-	char			*why;		/* why it ended, unfollowed */
 	int32_t			 seq;		/* the last frame taken: its */
 	u_char			 last[DECK_FRAME];	/* sequence, bytes */
 	int			 lastlen;
@@ -217,6 +207,8 @@ struct user {
 	TAILQ_HEAD(, terminal)	 terms;
 	int			 nterms;
 	uint32_t		 channels;	/* the last channel given */
+	TAILQ_HEAD(, page)	 pages;
+	int			 npages;
 	int			 watch;		/* what nshd was asked to watch */
 	int			 watching;	/* a watch waits */
 	time_t			 used;
@@ -275,12 +267,19 @@ static void	 log_event(uint32_t, size_t, const void *, size_t);
 static void	 past_add(struct past *, const void *, size_t);
 static void	 past_free(struct past *);
 static void	 rewatch(struct user *);
-static void	 reserved(uint32_t, struct user *);
+static void	 reserved(uint32_t, struct user *, struct deck_request *);
 static void	 opened(uint32_t, struct user *, struct deck_request *);
-static void	 followed(uint32_t, struct user *, struct deck_request *);
 static void	 closed(uint32_t, struct user *, struct deck_request *);
-static struct terminal *term_find(uint32_t, struct user **);
+static void	 consoles(uint32_t, struct user *, struct deck_request *);
+static struct page *page_get(uint32_t, struct user *, const char *);
+static struct page *page_stream(uint32_t, struct user **);
+static int	 page_send(struct page *, struct terminal *, struct jbuf *);
+static void	 page_away(struct user *, struct page *);
+static void	 page_idle(struct page *);
+static void	 page_forget(int, short, void *);
+static void	 page_free(struct user *, struct page *);
 static struct terminal *term_channel(struct user *, uint32_t);
+static struct terminal *term_named(struct user *, struct deck_request *);
 static void	 term_started(struct user *, uint32_t, int32_t);
 static void	 term_ready(struct terminal *);
 static void	 term_unfollowed(int, short, void *);
@@ -364,6 +363,7 @@ sessions_front(int fd, short event, void *arg)
 	struct deck_request	 r;
 	struct deck_pipe	*from;
 	struct terminal		*t;
+	struct page		*pg;
 	struct imsg		 imsg;
 	struct ibuf		 b;
 	struct user		*u;
@@ -397,7 +397,14 @@ sessions_front(int fd, short event, void *arg)
 			    NULL ||
 			    memchr(r.comment, '\0', sizeof(r.comment)) ==
 			    NULL || memchr(r.daemon, '\0', sizeof(r.daemon)) ==
-			    NULL || r.n < (r.kind == DECK_OPEN ? -1 : 0) ||
+			    NULL || memchr(r.page, '\0', sizeof(r.page)) ==
+			    NULL || ((r.kind == DECK_RESERVE ||
+			    r.kind == DECK_CONSOLES || r.kind == DECK_OPEN ||
+			    r.kind == DECK_TYPE || r.kind == DECK_CLOSE) &&
+			    (strlen(r.page) != DECK_PAGE ||
+			    strspn(r.page, "0123456789abcdef") != DECK_PAGE)) ||
+			    r.last < 0 ||
+			    r.n < (r.kind == DECK_OPEN ? -1 : 0) ||
 			    r.n > 255 || r.channel < 0 || r.seq < 0 ||
 			    r.minutes < 0 || r.minutes > NSHD_CONFIRMMAX ||
 			    (r.check != 0 && r.check != 1) ||
@@ -435,11 +442,13 @@ sessions_front(int fd, short event, void *arg)
 					from->paused = 0;
 					pipe_event(from);
 				}
-			/* or a terminal's stream: read nsh again */
-			if ((t = term_find(id, &u)) != NULL) {
-				t->sent = 0;
-				term_event(t);
-			}
+			/* or a page's stream: read its terminals again */
+			if ((pg = page_stream(id, &u)) != NULL)
+				TAILQ_FOREACH(t, &u->terms, entry)
+					if (t->page == pg) {
+						t->sent = 0;
+						term_event(t);
+					}
 			break;
 		case DECK_GONE:
 			gone(id);
@@ -499,13 +508,13 @@ request(uint32_t id, struct deck_request *r)
 		rewatch(u);
 		return;
 	case DECK_RESERVE:
-		reserved(id, u);
+		reserved(id, u, r);
 		return;
 	case DECK_OPEN:
 		opened(id, u, r);
 		return;
-	case DECK_TERMINAL:
-		followed(id, u, r);
+	case DECK_CONSOLES:
+		consoles(id, u, r);
 		return;
 	case DECK_CLOSE:
 		closed(id, u, r);
@@ -582,6 +591,7 @@ login(uint32_t id, struct deck_request *r)
 	TAILQ_INIT(&u->queue);
 	TAILQ_INIT(&u->streams);
 	TAILQ_INIT(&u->terms);
+	TAILQ_INIT(&u->pages);
 	strlcpy(u->name, r->text, sizeof(u->name));
 	strlcpy(u->addr, addr, sizeof(u->addr));
 	u->state = U_CONNECT;
@@ -1547,26 +1557,26 @@ rewatch(struct user *u)
 	next(u);
 }
 
-/*
- * A reservation of u's: a terminal on a channel that none of u's had
- * before, which nothing runs in until an open of that channel. It holds
- * one of u's DECK_TERMINALS, and ends if it is not opened within
- * DECK_FOLLOW seconds
- */
+/* reserve a terminal on a new channel, to open within DECK_FOLLOW seconds */
 static void
-reserved(uint32_t id, struct user *u)
+reserved(uint32_t id, struct user *u, struct deck_request *r)
 {
 	struct timeval	 tv = { DECK_FOLLOW, 0 };
 	struct terminal	*t;
+	struct page	*pg;
 
 	if (u->nterms == DECK_TERMINALS) {
 		reply(id, 503, "{\"error\":\"too many terminals\"}");
 		return;
 	}
+	if ((pg = page_get(id, u, r->page)) == NULL)
+		return;
 	if ((t = calloc(1, sizeof(*t))) == NULL)
 		fatal(NULL);
 	t->u = u;
 	t->channel = ++u->channels;
+	t->page = pg;
+	pg->nterms++;
 	t->state = TS_RESERVED;
 	t->pty = -1;
 	evtimer_set(&t->follow, term_unfollowed, t);
@@ -1577,13 +1587,8 @@ reserved(uint32_t id, struct user *u)
 }
 
 /*
- * An open of the terminal u reserved on the channel r names: nshd is
- * asked for its nsh, and the open answered at once. The same open again
- * is answered the same way, whatever its nsh has done since, and asks
- * nshd for nothing; one with other fields is refused. An open of a
- * channel never reserved, or whose terminal has ended and is gone, opens
- * nothing. A terminal that no stream follows within DECK_FOLLOW seconds
- * of its open ends
+ * Open the reserved terminal on r's channel: ask nshd for its nsh, and
+ * answer at once, the same way to a repeat.
  */
 static void
 opened(uint32_t id, struct user *u, struct deck_request *r)
@@ -1593,8 +1598,9 @@ opened(uint32_t id, struct user *u, struct deck_request *r)
 	struct pending	*p;
 	int		 n;
 
-	if ((t = term_channel(u, r->channel)) == NULL) {
-		if ((uint32_t)r->channel > u->channels)
+	if ((t = term_named(u, r)) == NULL) {
+		if ((uint32_t)r->channel > u->channels ||
+		    term_channel(u, r->channel) != NULL)
 			reply(id, 404, "{\"error\":\"no such terminal\"}");
 		else
 			reply(id, 410, "{\"error\":\"the terminal is "
@@ -1630,7 +1636,10 @@ opened(uint32_t id, struct user *u, struct deck_request *r)
 	t->rows = r->rows;
 	t->cols = r->cols;
 	t->state = TS_ASKED;
-	evtimer_add(&t->follow, &tv);
+	if (t->page->stream != 0)
+		evtimer_del(&t->follow);
+	else
+		evtimer_add(&t->follow, &tv);
 	/* asked of nshd as u's requests are, by no client of front's */
 	p->channel = t->channel;
 	p->r = *r;
@@ -1642,68 +1651,235 @@ opened(uint32_t id, struct user *u, struct deck_request *r)
 }
 
 /*
- * A stream for the terminal r names: what its nsh writes, from now, and
- * how it ends. A terminal has one stream; a stream opens none
+ * Stream r's page's consoles, replacing its old stream: replay the events
+ * after r's last, end each terminal that lost some, then send "attached".
  */
 static void
-followed(uint32_t id, struct user *u, struct deck_request *r)
+consoles(uint32_t id, struct user *u, struct deck_request *r)
 {
-	struct terminal	*t;
+	struct jbuf	 j = { NULL, 0, 0 };
+	struct terminal	*t, *tn;
+	struct replay	*e;
+	struct page	*pg;
+	uint32_t	*seen = NULL;
+	char		*skip = NULL;
+	size_t		 nseen = 0, i;
+	int		 first = 1;
 
-	if ((t = term_channel(u, r->channel)) == NULL) {
-		reply(id, 404, "{\"error\":\"no such terminal\"}");
+	if ((pg = page_get(id, u, r->page)) == NULL)
+		return;
+	if (r->last > pg->seq) {
+		reply(id, 400, "{\"error\":\"no such event\"}");
+		page_idle(pg);
 		return;
 	}
-	if (t->state == TS_RESERVED) {
-		reply(id, 409, "{\"error\":\"the terminal is not open\"}");
-		return;
-	}
-	if (t->id != 0) {
-		reply(id, 409, "{\"error\":\"the terminal has its stream\"}");
-		return;
-	}
-	evtimer_del(&t->follow);
-	t->id = id;
+	if (pg->stream != 0)
+		pipe_compose(&tofront, DECK_END, pg->stream, -1, NULL, 0);
+	pg->stream = id;
 	head(id, 200, 1, NULL, 0);
-	if (t->state == TS_ENDED)
-		term_end(u, t, t->why);
-	else if (t->state == TS_RUNS)
-		term_ready(t);
+	/* terminals with events kept after r's last, and which lost some */
+	TAILQ_FOREACH(e, &pg->replay, entry) {
+		if (e->id <= r->last)
+			continue;
+		for (i = 0; i < nseen && seen[i] != e->channel; i++)
+			;
+		if (i < nseen)
+			continue;
+		if ((seen = reallocarray(seen, nseen + 1,
+		    sizeof(*seen))) == NULL ||
+		    (skip = realloc(skip, nseen + 1)) == NULL)
+			fatal(NULL);
+		seen[nseen] = e->channel;
+		skip[nseen++] = e->prev > r->last;
+	}
+	TAILQ_FOREACH(e, &pg->replay, entry) {
+		if (e->id <= r->last)
+			continue;
+		for (i = 0; seen[i] != e->channel; i++)
+			;
+		if (skip[i])
+			continue;
+		j_raw(&j, e->text, e->len);
+		j_flush(&j, id);
+	}
+	TAILQ_FOREACH_SAFE(t, &u->terms, entry, tn) {
+		if (t->page != pg)
+			continue;
+		for (i = 0; i < nseen && seen[i] != t->channel; i++)
+			;
+		if (t->lastev > r->last && (i == nseen || skip[i])) {
+			term_end(u, t, "output lost while the page was away");
+			continue;
+		}
+		if (t->state != TS_RESERVED)
+			evtimer_del(&t->follow);
+		t->sent = 0;
+		if (t->state == TS_RUNS && !t->announced)
+			term_ready(t);
+		else
+			term_event(t);
+	}
+	free(seen);
+	free(skip);
+	J(&j, "event: attached\ndata: {\"channels\":[");
+	TAILQ_FOREACH(t, &u->terms, entry)
+		if (t->page == pg) {
+			j_fmt(&j, "%s%u", first ? "" : ",", t->channel);
+			first = 0;
+		}
+	j_fmt(&j, "],\"upto\":%u}\n\n", u->channels);
+	j_flush(&j, id);
 }
 
-/*
- * The terminal r names, closed, whether it is reserved, opening or
- * running, and its stream with it. A channel of u's that has ended
- * already is closed
- */
+/* find or make u's page called name; NULL after refusing request id */
+static struct page *
+page_get(uint32_t id, struct user *u, const char *name)
+{
+	struct page	*pg;
+
+	TAILQ_FOREACH(pg, &u->pages, entry)
+		if (strcmp(pg->name, name) == 0) {
+			evtimer_del(&pg->idle);
+			return (pg);
+		}
+	if (u->npages == DECK_PAGES) {
+		reply(id, 503, "{\"error\":\"too many pages\"}");
+		return (NULL);
+	}
+	if ((pg = calloc(1, sizeof(*pg))) == NULL)
+		fatal(NULL);
+	pg->u = u;
+	strlcpy(pg->name, name, sizeof(pg->name));
+	evtimer_set(&pg->idle, page_forget, pg);
+	TAILQ_INIT(&pg->replay);
+	TAILQ_INSERT_TAIL(&u->pages, pg, entry);
+	u->npages++;
+	return (pg);
+}
+
+/* the page with stream id, and its user, or NULL */
+static struct page *
+page_stream(uint32_t id, struct user **up)
+{
+	struct user	*u;
+	struct page	*pg;
+
+	if (id == 0)
+		return (NULL);
+	TAILQ_FOREACH(u, &users, entry)
+		TAILQ_FOREACH(pg, &u->pages, entry)
+			if (pg->stream == id) {
+				*up = u;
+				return (pg);
+			}
+	return (NULL);
+}
+
+/* number, keep and send t's event j; returns the messages sent to front */
+static int
+page_send(struct page *pg, struct terminal *t, struct jbuf *j)
+{
+	struct jbuf	 e = { NULL, 0, 0 };
+	struct replay	*r, *old;
+
+	j_fmt(&e, "id: %lld\n", (long long)++pg->seq);
+	j_raw(&e, j->p, j->len);
+	free(j->p);
+	memset(j, 0, sizeof(*j));
+	if ((r = malloc(sizeof(*r) + e.len)) == NULL)
+		fatal(NULL);
+	r->id = pg->seq;
+	r->channel = t->channel;
+	r->prev = t->lastev;
+	r->len = e.len;
+	memcpy(r->text, e.p, e.len);
+	t->lastev = pg->seq;
+	TAILQ_INSERT_TAIL(&pg->replay, r, entry);
+	pg->replaylen += r->len;
+	while (pg->replaylen > DECK_REPLAY &&
+	    (old = TAILQ_FIRST(&pg->replay)) != r) {
+		TAILQ_REMOVE(&pg->replay, old, entry);
+		pg->replaylen -= old->len;
+		explicit_bzero(old, sizeof(*old) + old->len);
+		free(old);
+	}
+	if (pg->stream == 0) {
+		explicit_bzero(e.p, e.len);
+		free(e.p);
+		return (0);
+	}
+	return (j_flush(&e, pg->stream));
+}
+
+/* pg's stream is gone: its terminals wait DECK_FOLLOW seconds for another */
+static void
+page_away(struct user *u, struct page *pg)
+{
+	struct timeval	 tv = { DECK_FOLLOW, 0 };
+	struct terminal	*t;
+
+	pg->stream = 0;
+	TAILQ_FOREACH(t, &u->terms, entry)
+		if (t->page == pg && t->state != TS_RESERVED) {
+			t->sent = 0;
+			evtimer_add(&t->follow, &tv);
+			term_event(t);
+		}
+	page_idle(pg);
+}
+
+/* forget pg later if it has no stream or terminal */
+static void
+page_idle(struct page *pg)
+{
+	struct timeval	 tv = { DECK_FOLLOW, 0 };
+
+	if (pg->stream == 0 && pg->nterms == 0)
+		evtimer_add(&pg->idle, &tv);
+}
+
+/* forget pg, idle for DECK_FOLLOW seconds */
+static void
+page_forget(int fd, short event, void *arg)
+{
+	struct page	*pg = arg;
+
+	page_free(pg->u, pg);
+}
+
+/* free pg and its kept events */
+static void
+page_free(struct user *u, struct page *pg)
+{
+	struct replay	*e;
+
+	evtimer_del(&pg->idle);
+	while ((e = TAILQ_FIRST(&pg->replay)) != NULL) {
+		TAILQ_REMOVE(&pg->replay, e, entry);
+		explicit_bzero(e, sizeof(*e) + e->len);
+		free(e);
+	}
+	TAILQ_REMOVE(&u->pages, pg, entry);
+	u->npages--;
+	explicit_bzero(pg, sizeof(*pg));
+	free(pg);
+}
+
+/* close the terminal on r's channel; an ended one is already closed */
 static void
 closed(uint32_t id, struct user *u, struct deck_request *r)
 {
 	struct terminal	*t;
 
-	if (r->channel == 0 || (uint32_t)r->channel > u->channels) {
+	if (r->channel == 0 || (uint32_t)r->channel > u->channels ||
+	    ((t = term_channel(u, r->channel)) != NULL &&
+	    t != term_named(u, r))) {
 		reply(id, 404, "{\"error\":\"no such terminal\"}");
 		return;
 	}
-	if ((t = term_channel(u, r->channel)) != NULL)
+	if (t != NULL)
 		term_end(u, t, "closed");
 	reply(id, 200, "{\"ok\":true}");
-}
-
-/* the terminal with stream id, and its user, or NULL */
-static struct terminal *
-term_find(uint32_t id, struct user **up)
-{
-	struct terminal	*t;
-	struct user	*u;
-
-	TAILQ_FOREACH(u, &users, entry)
-		TAILQ_FOREACH(t, &u->terms, entry)
-			if (t->id == id) {
-				*up = u;
-				return (t);
-			}
-	return (NULL);
 }
 
 /* u's terminal on channel, or NULL */
@@ -1718,12 +1894,19 @@ term_channel(struct user *u, uint32_t channel)
 	return (NULL);
 }
 
-/*
- * nshd's answer to the terminal on channel: if status is 0, its pty,
- * which came before, is read and written once a stream follows it; else
- * the terminal ends, with the reason nshd printed, which a stream that
- * follows it later is told
- */
+/* u's terminal on r's channel, if r names its page; else NULL */
+static struct terminal *
+term_named(struct user *u, struct deck_request *r)
+{
+	struct terminal	*t;
+
+	if ((t = term_channel(u, r->channel)) == NULL ||
+	    strcmp(t->page->name, r->page) != 0)
+		return (NULL);
+	return (t);
+}
+
+/* nshd's answer to the open on channel: run the terminal, or end it */
 static void
 term_started(struct user *u, uint32_t channel, int32_t status)
 {
@@ -1737,23 +1920,18 @@ term_started(struct user *u, uint32_t channel, int32_t status)
 		    strndup(u->out, u->outlen) :
 		    strdup("nshd gave no terminal")) == NULL)
 			fatal(NULL);
-		if (t->id != 0) {
-			term_end(u, t, why);
-			free(why);
-		} else {
-			t->state = TS_ENDED;
-			t->why = why;
-		}
+		term_end(u, t, why);
+		free(why);
 		return;
 	}
 	if (fcntl(t->pty, F_SETFL, O_NONBLOCK) == -1)
 		fatal("fcntl");
 	t->state = TS_RUNS;
-	if (t->id != 0)
+	if (t->page->stream != 0)
 		term_ready(t);
 }
 
-/* t runs, and its stream follows it: the stream says so, and t is read */
+/* t is running and followed: send "ready" and read t */
 static void
 term_ready(struct terminal *t)
 {
@@ -1761,36 +1939,32 @@ term_ready(struct terminal *t)
 
 	j_fmt(&j, "event: ready\ndata: {\"channel\":%u,\"label\":\"nsh %d\","
 	    "\"rtable\":%d}\n\n", t->channel, t->n, t->rtable);
-	j_flush(&j, t->id);
+	t->sent += page_send(t->page, t, &j);
+	t->announced = 1;
 	term_event(t);
 }
 
-/* no stream followed t in time: it ends */
+/* t not opened, or not followed, in time: end it */
 static void
 term_unfollowed(int fd, short event, void *arg)
 {
 	struct terminal	*t = arg;
 
-	term_end(t->u, t, NULL);
+	term_end(t->u, t, t->state == TS_RESERVED ? "not opened in time" :
+	    "the page did not connect in time");
 }
 
-/*
- * What nsh writes, read and sent to the terminal's stream as an event
- * in base64, and what was typed, written to nsh. When nsh ends, so does
- * the terminal
- */
+/* relay between nsh and t's page */
 static void
 term_io(int fd, short event, void *arg)
 {
 	struct terminal	*t = arg;
-	struct user	*u;
+	struct user	*u = t->u;
 	unsigned char	 buf[DECK_PTY];
 	char		 b64[DECK_PTY / 3 * 4 + 1];
 	struct jbuf	 j = { NULL, 0, 0 };
 	ssize_t		 n;
 
-	if (term_find(t->id, &u) != t)
-		fatalx("%s: no such terminal", __func__);
 	t->events = 0;
 	if (event & EV_WRITE) {
 		if ((n = write(t->pty, t->typed, t->typedlen)) == -1 &&
@@ -1813,27 +1987,25 @@ term_io(int fd, short event, void *arg)
 		if (n > 0) {
 			if (b64_ntop(buf, n, b64, sizeof(b64)) == -1)
 				fatalx("%s: b64_ntop", __func__);
-			J(&j, "event: out\ndata: ");
+			j_fmt(&j, "event: out\ndata: {\"channel\":%u,"
+			    "\"data\":\"", t->channel);
 			j_raw(&j, b64, strlen(b64));
-			J(&j, "\n\n");
-			t->sent += j_flush(&j, t->id);
+			J(&j, "\"}\n\n");
+			t->sent += page_send(t->page, t, &j);
 		}
 	}
 	term_event(t);
 }
 
-/*
- * t's pty, once it runs and a stream follows it, read while front may
- * take more, and written while t has some
- */
+/* watch t's pty: read while followed and within DECK_CWINDOW, write if typed */
 static void
 term_event(struct terminal *t)
 {
 	short	 events = 0;
 
-	if (t->state != TS_RUNS || t->id == 0)
+	if (t->state != TS_RUNS)
 		return;
-	if (t->sent < DECK_WINDOW)
+	if (t->page->stream != 0 && t->sent < DECK_CWINDOW)
 		events |= EV_READ;
 	if (t->typedlen > 0)
 		events |= EV_WRITE;
@@ -1846,15 +2018,13 @@ term_event(struct terminal *t)
 	event_add(&t->ev, NULL);
 }
 
-/*
- * t ended, as why says, and its stream with it, if one follows it; and
- * its pty closed, so nsh ends
- */
+/* end t, telling its page why, and close its pty, ending nsh */
 static void
 term_end(struct user *u, struct terminal *t, const char *why)
 {
 	struct jbuf	 j = { NULL, 0, 0 };
 	struct pending	*p;
+	struct page	*pg = t->page;
 
 	/* its open, if nshd is not yet asked for it, is not asked */
 	TAILQ_FOREACH(p, &u->queue, entry)
@@ -1864,13 +2034,10 @@ term_end(struct user *u, struct terminal *t, const char *why)
 			pending_free(p);
 			break;
 		}
-	if (why != NULL && t->id != 0) {
-		J(&j, "event: end\ndata: {\"text\":");
-		j_str(&j, why, strlen(why));
-		J(&j, "}\n\n");
-		j_flush(&j, t->id);
-		pipe_compose(&tofront, DECK_END, t->id, -1, NULL, 0);
-	}
+	j_fmt(&j, "event: end\ndata: {\"channel\":%u,\"text\":", t->channel);
+	j_str(&j, why, strlen(why));
+	J(&j, "}\n\n");
+	page_send(pg, t, &j);
 	evtimer_del(&t->follow);
 	if (t->events != 0)
 		event_del(&t->ev);
@@ -1881,9 +2048,10 @@ term_end(struct user *u, struct terminal *t, const char *why)
 	if (t->typed != NULL)
 		explicit_bzero(t->typed, t->typedlen);
 	free(t->typed);
-	free(t->why);
 	explicit_bzero(t, sizeof(*t));
 	free(t);
+	pg->nterms--;
+	page_idle(pg);
 }
 
 /*
@@ -1904,8 +2072,7 @@ typed(uint32_t id, struct user *u, struct deck_request *r)
 	char		*p;
 	int		 len;
 
-	if ((t = term_channel(u, r->channel)) == NULL ||
-	    t->state != TS_RUNS) {
+	if ((t = term_named(u, r)) == NULL || t->state != TS_RUNS) {
 		reply(id, 404, "{\"error\":\"no such terminal\"}");
 		return;
 	}
@@ -1966,11 +2133,11 @@ gone(uint32_t id)
 	struct user		*u;
 	struct pending		*p;
 	struct stream		*s;
-	struct terminal		*t;
+	struct page		*pg;
 
-	/* a terminal's stream: nsh ends with it */
-	if ((t = term_find(id, &u)) != NULL)
-		term_end(u, t, NULL);
+	/* a page's stream: its terminals wait for another */
+	if ((pg = page_stream(id, &u)) != NULL)
+		page_away(u, pg);
 	TAILQ_FOREACH(u, &users, entry) {
 		if (u->cur != NULL && u->cur->id == id) {
 			u->cur->gone = 1;
@@ -2021,7 +2188,8 @@ sessions_idle(int fd, short event, void *arg)
 
 	TAILQ_FOREACH_SAFE(u, &users, entry, next)
 		if (u->state == U_READY && TAILQ_EMPTY(&u->streams) &&
-		    TAILQ_EMPTY(&u->terms) && u->cur == NULL &&
+		    TAILQ_EMPTY(&u->terms) && TAILQ_EMPTY(&u->pages) &&
+		    u->cur == NULL &&
 		    now - u->used > DECK_IDLE) {
 			log_info("%s: unused, logged out", u->name);
 			user_free(u);
@@ -2388,10 +2556,17 @@ user_free(struct user *u)
 {
 	struct pending	*p;
 	struct stream	*s;
+	struct page	*pg;
 	size_t		 i;
 
 	while (!TAILQ_EMPTY(&u->terms))
 		term_end(u, TAILQ_FIRST(&u->terms), "logged out");
+	while ((pg = TAILQ_FIRST(&u->pages)) != NULL) {
+		if (pg->stream != 0)
+			pipe_compose(&tofront, DECK_END, pg->stream, -1, NULL,
+			    0);
+		page_free(u, pg);
+	}
 	if (u->cur != NULL) {
 		/* an answer begun still ends as valid JSON */
 		if (u->cur->id != 0 && !u->cur->gone && u->headed) {

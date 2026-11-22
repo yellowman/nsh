@@ -1,13 +1,7 @@
 /*
- * term.js: terminals, each nsh on a pty, which nshdeck runs for the user
- * logged in (nshdeck(8)'s reserve, open, terminal, type and close), each
- * in a tab of its own. A reservation asks for its channel, and an open
- * of the channel starts its nsh;
- * xterm.js draws it; what nsh writes comes on the channel's event
- * stream, in base64; and what is typed goes, as its bytes, in frames,
- * one at a time, each with its sequence, and the same frame again until
- * nshdeck takes it. A tab keeps all of that its own, and runs on while
- * another is shown
+ * term.js: nsh terminals in tabs (xterm.js), over nshdeck(8)'s reserve,
+ * open, consoles, type and close. Output comes on the page's one
+ * consoles stream; typed frames go one at a time, resent until taken.
  */
 "use strict";
 
@@ -15,6 +9,15 @@ var TFRAME = 750;	/* a frame's bytes, at most */
 var tabs = [];		/* the terminals' tabs, in their order */
 var tab = null;		/* the tab shown */
 var tabsMade = 0;	/* tabs made, which numbers each one's ids */
+var consoles = null;	/* the page's consoles stream */
+var closing = {};	/* channels being closed (tclosing) */
+/* this page's name; nshdeck groups terminals by it */
+var page = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    function (b) {
+	return (b + 256).toString(16).slice(1);
+});
+
+page = page.join("");
 
 /* the header: the shown tab's state, and its buttons, which act on it */
 function tshow() {
@@ -22,9 +25,8 @@ function tshow() {
 
 	$("term-state").textContent = t === null ? "no terminal" : t.text;
 	$("term-led").className = "led " + (t === null ? "off" : t.led);
-	$("term-connect").disabled = t === null || t.stream !== null ||
-	    t.opening;
-	$("term-end").disabled = t === null || t.stream === null;
+	$("term-connect").disabled = t === null || t.live || t.opening;
+	$("term-end").disabled = t === null || !t.live;
 }
 
 /* tab t's state, in words, and its light */
@@ -57,7 +59,8 @@ function tsend(t) {
 	}
 	for (i = 0; i < n; i++)
 		s += String.fromCharCode(b[i]);
-	t.frame = { channel: t.channel, seq: t.seq + 1, data: btoa(s) };
+	t.frame = { page: page, channel: t.channel, seq: t.seq + 1,
+	    data: btoa(s) };
 	if (t.size !== null) {
 		t.frame.rows = t.size.rows;
 		t.frame.cols = t.size.cols;
@@ -114,15 +117,12 @@ function tretry(name, fields, tries) {
 	});
 }
 
-/*
- * A new tab, shown, and an nsh opened in it: its terminal, which
- * xterm.js draws in its panel, and its nsh's channel, stream and what is
- * typed into it, which it shares with no other tab
- */
+/* make a tab, show it and open an nsh in it */
 function tnew() {
-	var t = { n: ++tabsMade, stream: null, channel: 0, runs: false,
+	var t = { n: ++tabsMade, live: false, channel: 0, runs: false,
 	    opening: false, closed: false, table: null, typed: [],
-	    size: null, seq: 0, frame: null, text: "", led: "off" };
+	    size: null, seq: 0, frame: null, text: "", led: "off",
+	    label: "nsh" };
 
 	t.tab = document.createElement("span");
 	t.tab.className = "ttab";
@@ -209,17 +209,13 @@ function tfit(t) {
 	t.fit.fit();
 }
 
-/*
- * An nsh in tab t, if none runs or is opening there: a channel reserved,
- * and then opened. Once the channel is reserved, closing the tab closes
- * it, as a refusal does; a tab closed before that closes it when it
- * comes
- */
+/* start an nsh in tab t: reserve a channel for the page, then open it */
 function tconnect(t) {
 	var fields;
 
-	if (t.stream !== null || t.opening)
+	if (t.live || t.opening)
 		return;
+	tconsoles();
 	t.channel = 0;
 	t.typed = [];
 	t.size = null;
@@ -227,14 +223,15 @@ function tconnect(t) {
 	t.frame = null;
 	/* nsh begins in the table the page is focused on, as nsh -T does */
 	t.table = table;
-	fields = { rows: t.term.rows, cols: t.term.cols };
+	fields = { page: page, rows: t.term.rows, cols: t.term.cols };
 	if (t.table !== null)
 		fields.rtable = t.table;
 	t.opening = true;
 	tstate(t, "starting nsh", "warn");
-	tretry("reserve", {}, 3).then(function (j) {
+	tretry("reserve", { page: page }, 3).then(function (j) {
 		if (j.ok && !t.closed) {
 			t.channel = fields.channel = j.channel;
+			t.live = true;
 			return tretry("open", fields, 3);
 		}
 		if (j.ok)
@@ -242,77 +239,129 @@ function tconnect(t) {
 		return j;
 	}).then(function (j) {
 		t.opening = false;
-		if (t.closed)
-			return;
-		if (j.ok)
-			tfollow(t, j.channel);
-		else {
-			if (t.channel !== 0)
-				tclosing(t.channel);
-			t.channel = 0;
+		if (!t.closed && !j.ok && t.live)
+			tend(t, j.error);
+		else if (!t.closed && !j.ok)
 			tstate(t, j.error, "off");
-		}
+		tquiet();
 	}, function () {
 		t.opening = false;
-		if (t.closed)
-			return;
-		if (t.channel !== 0)
-			tclosing(t.channel);
-		t.channel = 0;
-		tstate(t, "nshdeck did not answer", "off");
+		if (!t.closed && t.live)
+			tend(t, "nshdeck did not answer");
+		else if (!t.closed)
+			tstate(t, "nshdeck did not answer", "off");
+		tquiet();
 	});
 }
 
-/* the stream of tab t's terminal, on channel c: what its nsh writes */
-function tfollow(t, c) {
-	var s = new EventSource("api/terminal?channel=" + c);
+/* the live tab on channel c, or null */
+function tchannel(c) {
+	var i;
 
-	t.stream = s;
-	t.channel = c;
-	tstate(t, "starting nsh", "warn");
+	for (i = 0; i < tabs.length; i++)
+		if (tabs[i].live && tabs[i].channel === c)
+			return tabs[i];
+	return null;
+}
+
+/* mark tab t running, with its table */
+function trunning(t) {
+	tstate(t, t.label + (t.table === null ? "" :
+	    ", opened in table " + t.table), "on");
+}
+
+/* open the page's consoles stream if it has none; a lost one resumes */
+function tconsoles() {
+	var s;
+
+	if (consoles !== null)
+		return;
+	s = consoles = new EventSource("api/consoles?page=" + page);
 	s.addEventListener("ready", function (e) {
-		var r = JSON.parse(e.data);
+		var r = JSON.parse(e.data), t = tchannel(r.channel);
 
-		if (t.stream !== s)
+		if (t === null)
 			return;
 		t.runs = true;
+		t.label = r.label;
 		t.name.textContent = r.label;
 		t.shut.setAttribute("aria-label", "Close " + r.label);
-		tstate(t, r.label + (t.table === null ? "" :
-		    ", opened in table " + t.table), "on");
+		trunning(t);
 		tsend(t);
 		if (t === tab)
 			t.term.focus();
 	});
 	s.addEventListener("out", function (e) {
-		var a = atob(e.data), b = new Uint8Array(a.length), i;
+		var r = JSON.parse(e.data), t = tchannel(r.channel), a, b, i;
 
-		if (t.stream !== s)
+		if (t === null)
 			return;
+		a = atob(r.data);
+		b = new Uint8Array(a.length);
 		for (i = 0; i < a.length; i++)
 			b[i] = a.charCodeAt(i);
 		t.term.write(b);
 	});
 	s.addEventListener("end", function (e) {
-		if (t.stream === s)
-			tgone(t, JSON.parse(e.data).text);
+		var r = JSON.parse(e.data), t = tchannel(r.channel);
+
+		delete closing[r.channel];
+		if (t !== null)
+			tgone(t, r.text);
 	});
-	/* EventSource would ask again, which follows no terminal now */
+	s.addEventListener("attached", function (e) {
+		var r = JSON.parse(e.data);
+
+		/* stop closing channels whose terminals have ended */
+		Object.keys(closing).forEach(function (k) {
+			var c = Number(k);
+
+			if (c <= r.upto && r.channels.indexOf(c) === -1)
+				delete closing[c];
+		});
+		tabs.forEach(function (t) {
+			if (!t.live || t.channel > r.upto)
+				return;
+			if (r.channels.indexOf(t.channel) === -1)
+				tgone(t, "ended while the page was away");
+			else if (t.runs)
+				trunning(t);
+			else
+				tstate(t, "starting nsh", "warn");
+		});
+	});
+	/* the browser reconnects; if it gives up, every nsh has ended */
 	s.onerror = function () {
-		if (t.stream === s)
-			tend(t, "disconnected");
+		if (consoles !== s)
+			return;
+		if (s.readyState === EventSource.CLOSED) {
+			consoles = null;
+			tabs.forEach(function (t) {
+				tgone(t, "disconnected");
+			});
+		} else
+			tabs.forEach(function (t) {
+				if (t.live)
+					tstate(t, "reconnecting", "warn");
+			});
 	};
 }
 
-/*
- * Tab t's stream ended, and its nsh with it, as why says; the tab keeps
- * what its nsh wrote
- */
-function tgone(t, why) {
-	if (t.stream === null)
+/* close the consoles stream if no tab needs it */
+function tquiet() {
+	if (consoles === null || tabs.some(function (t) {
+		return t.live || t.opening;
+	}))
 		return;
-	t.stream.close();
-	t.stream = null;
+	consoles.close();
+	consoles = null;
+}
+
+/* tab t's nsh ended, as why says; keep its output */
+function tgone(t, why) {
+	if (!t.live)
+		return;
+	t.live = false;
 	t.channel = 0;
 	t.runs = false;
 	t.typed = [];
@@ -320,22 +369,36 @@ function tgone(t, why) {
 	why = why.trim();
 	t.term.write("\r\n\x1b[2m[" + why + "]\x1b[0m\r\n");
 	tstate(t, why, "off");
+	tquiet();
 }
 
-/*
- * channel c closed; if nshdeck does not answer, its terminal ends all
- * the same once no stream follows it
- */
+/* close channel c; retry each second until nshdeck answers ok or 4xx */
 function tclosing(c) {
-	ask("POST", "close", { channel: c }).catch(function () {
-		return null;
+	if (closing[c])
+		return;
+	closing[c] = true;
+	tcloseask(c);
+}
+
+function tcloseask(c) {
+	ask("POST", "close", { page: page, channel: c }).then(function (j) {
+		return j.ok || (j.httpStatus >= 400 && j.httpStatus < 500);
+	}, function () {
+		return false;
+	}).then(function (done) {
+		if (!closing[c])
+			return;
+		if (done)
+			delete closing[c];
+		else
+			setTimeout(function () {
+				if (closing[c])
+					tcloseask(c);
+			}, 1000);
 	});
 }
 
-/*
- * tab t's nsh, ended by the page, as why says: its channel closed, as
- * its stream is, so that nshdeck need not notice the stream's end
- */
+/* end tab t's nsh, as why says: close its channel */
 function tend(t, why) {
 	if (t.channel !== 0)
 		tclosing(t.channel);
@@ -355,6 +418,7 @@ function tclose(t) {
 	if (tab === t)
 		tselect(tabs.length > 0 ? tabs[Math.min(i, tabs.length - 1)] :
 		    null);
+	tquiet();
 }
 
 /* the page's text size in pixels, which the terminals' follows */

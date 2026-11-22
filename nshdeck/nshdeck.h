@@ -34,6 +34,7 @@
 #define DECK_WINDOW	16		/* an answer's messages front has */
 					/* not written, at most */
 #define DECK_TERMINALS	4		/* a user's terminals, at most */
+#define DECK_PAGE	32		/* a page's name, in hex */
 
 /* what a request asks */
 enum deck_kind {
@@ -49,7 +50,7 @@ enum deck_kind {
 	DECK_ROLLBACK,
 	DECK_OP,
 	DECK_COMPLETE,
-	DECK_TERMINAL,
+	DECK_CONSOLES,
 	DECK_TYPE,
 	DECK_EVENTS,
 	DECK_RULES,
@@ -76,6 +77,8 @@ struct deck_request {
 	char		password[NSHD_PASSWORD];
 	char		comment[NSHD_COMMENT];
 	char		daemon[NSHD_DAEMON];	/* whose rules */
+	char		page[DECK_PAGE + 1];	/* reserve's or consoles' */
+						/* page, or "" */
 	int32_t		n;		/* rollback's n, an operation's, */
 					/* rules' or a terminal's rtable, */
 					/* configure mode, or 1 for a */
@@ -89,6 +92,8 @@ struct deck_request {
 					/* NSHD_WATCH_* */
 	int32_t		rows;		/* a terminal's size, or 0 */
 	int32_t		cols;
+	int64_t		last;		/* last console event the */
+					/* page has, or 0 */
 };
 
 /* session to front: how an answer begins */

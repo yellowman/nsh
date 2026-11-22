@@ -124,6 +124,7 @@ struct params {
 	char	cookie[1024];
 	char	xdeck[8];
 	char	addr[DECK_ADDR];
+	char	lastid[24];
 };
 
 /* what each endpoint is, and the fields it takes */
@@ -149,6 +150,7 @@ struct params {
 #define F_BRIDGE	0x100000
 #define F_CHANNEL	0x400000
 #define F_SEQ		0x800000
+#define F_PAGE		0x1000000
 static const struct endpoint {
 	const char	*name;
 	int		 kind;
@@ -167,13 +169,13 @@ static const struct endpoint {
 	{ "rollback",	DECK_ROLLBACK,	1, F_N },
 	{ "op",		DECK_OP,	1, F_LINE | F_RTABLE },
 	{ "complete",	DECK_COMPLETE,	0, F_LINE | F_HELP },
-	{ "reserve",	DECK_RESERVE,	1, 0 },
-	{ "open",	DECK_OPEN,	1, F_CHANNEL | F_ROWS | F_COLS |
-	    F_RTABLE },
-	{ "terminal",	DECK_TERMINAL,	0, F_CHANNEL },
-	{ "type",	DECK_TYPE,	1, F_CHANNEL | F_SEQ | F_DATA |
-	    F_ROWS | F_COLS },
-	{ "close",	DECK_CLOSE,	1, F_CHANNEL },
+	{ "reserve",	DECK_RESERVE,	1, F_PAGE },
+	{ "open",	DECK_OPEN,	1, F_PAGE | F_CHANNEL | F_ROWS |
+	    F_COLS | F_RTABLE },
+	{ "consoles",	DECK_CONSOLES,	0, F_PAGE },
+	{ "type",	DECK_TYPE,	1, F_PAGE | F_CHANNEL | F_SEQ |
+	    F_DATA | F_ROWS | F_COLS },
+	{ "close",	DECK_CLOSE,	1, F_PAGE | F_CHANNEL },
 	{ "events",	DECK_EVENTS,	0, F_LOGS },
 	{ "rules",	DECK_RULES,	0, F_DAEMON | F_RTABLE },
 	{ "setrules",	DECK_SETRULES,	1, F_DAEMON | F_RTABLE | F_TEXT },
@@ -486,7 +488,7 @@ front_request(struct conn *c)
 		return (0);
 	}
 	/* a page of another site cannot set this without asking */
-	if (e->kind != DECK_EVENTS && e->kind != DECK_TERMINAL &&
+	if (e->kind != DECK_EVENTS && e->kind != DECK_CONSOLES &&
 	    strcmp(p.xdeck, "1") != 0) {
 		front_error(c, 403, "not the page's");
 		return (0);
@@ -516,6 +518,17 @@ front_request(struct conn *c)
 		return (0);
 	}
 	front_unbody(c);
+	/* consoles: the page's Last-Event-ID, if any */
+	if (e->kind == DECK_CONSOLES && p.lastid[0] != '\0') {
+		r.last = strtonum(p.lastid, 0, INT64_MAX, &errstr);
+		if (errstr != NULL ||
+		    strspn(p.lastid, "0123456789") != strlen(p.lastid)) {
+			explicit_bzero(&r, sizeof(r));
+			free(text);
+			front_error(c, 400, "bad Last-Event-ID");
+			return (0);
+		}
+	}
 	for (i = 0; text != NULL && text[i] != '\0'; i += n) {
 		n = strnlen(text + i, NSHD_TEXT);
 		pipe_compose(&session, DECK_TEXT, c->id, -1, text + i, n);
@@ -602,6 +615,7 @@ front_params(struct conn *c, struct params *p)
 		P("HTTP_COOKIE", cookie),
 		P("HTTP_X_NSHDECK", xdeck),
 		P("REMOTE_ADDR", addr),
+		P("HTTP_LAST_EVENT_ID", lastid),
 #undef P
 	};
 	const unsigned char	*s = (unsigned char *)c->params;
@@ -666,6 +680,7 @@ front_fields(const char *form, int fields, struct deck_request *r,
 		{ "channel", F_CHANNEL }, { "seq", F_SEQ },
 		{ "daemon", F_DAEMON }, { "text", F_TEXT },
 		{ "interface", F_IFNAME }, { "bridge", F_BRIDGE },
+		{ "page", F_PAGE },
 	};
 	char		 key[16], value[NSHD_LINE];
 	const char	*p, *eq, *end;
@@ -706,6 +721,9 @@ front_fields(const char *form, int fields, struct deck_request *r,
 		return (-1);
 	/* a frame typed has its sequence */
 	if (r->kind == DECK_TYPE && (seen & F_SEQ) == 0)
+		return (-1);
+	/* a page's requests name the page */
+	if ((fields & F_PAGE) && (seen & F_PAGE) == 0)
 		return (-1);
 	if (r->kind == DECK_OPEN && (seen & F_RTABLE) == 0)
 		r->n = -1;
@@ -807,6 +825,13 @@ front_field(int f, const char *v, struct deck_request *r)
 	case F_CHANNEL:
 		r->channel = strtonum(v, 1, INT32_MAX, &errstr);
 		return (errstr == NULL ? 0 : -1);
+	case F_PAGE:
+		/* DECK_PAGE lowercase hex digits */
+		if (strlen(v) != DECK_PAGE ||
+		    strspn(v, "0123456789abcdef") != DECK_PAGE)
+			return (-1);
+		return (strlcpy(r->page, v, sizeof(r->page)) >=
+		    sizeof(r->page) ? -1 : 0);
 	case F_ROWS:
 		r->rows = strtonum(v, 1, NSHD_TERMSIZE, &errstr);
 		return (errstr == NULL ? 0 : -1);

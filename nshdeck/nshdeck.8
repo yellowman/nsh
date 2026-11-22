@@ -368,7 +368,7 @@ Each field may be given only once.
 Every request except a stream,
 .Cm events
 or
-.Cm terminal ,
+.Cm consoles ,
 must have the header
 .Ql X-Nshdeck: 1 .
 Only
@@ -564,15 +564,24 @@ If the browser falls more than 1 MB behind, the oldest events not yet
 sent to it are dropped, and a dropped event is sent in their place, so
 that the page requests again what it shows.
 .It Cm reserve
-POST.
-Reserves a terminal, and starts nothing: the answer has
+POST, with
+.Ar page ,
+32 hexadecimal digits in lower case, which the page chooses at random
+as its name.
+Reserves a terminal for that page without starting anything: the
+answer has
 .Ar channel ,
 a number none of the login's terminals had before.
 A reserved terminal not opened within 30 seconds ends.
+A user may have at most 4 pages at once; see
+.Cm consoles
+for when a page is forgotten.
 .It Cm open
 POST, with
+.Ar page
+and
 .Ar channel ,
-a reserved one;
+one the page reserved;
 .Ar rows
 and
 .Ar cols ,
@@ -596,41 +605,71 @@ to
 .Dq nsh 4 .
 The same open again is answered the same way, and starts nothing; with
 other fields, it is refused with 409.
-An open of a channel never reserved is refused with 404, and of one
-closed, or whose terminal has ended and is gone, with 410; neither
-starts anything.
-A terminal that has no stream 30 seconds after its open ends.
+An open of a channel never reserved, or reserved by another page, is
+refused with 404, and of one closed, or whose terminal has ended and is
+gone, with 410; neither starts anything.
+A terminal ends if its page has no
+.Cm consoles
+stream 30 seconds after it is opened.
 A user may have at most 4 terminals, those reserved too.
-.It Cm terminal
+.It Cm consoles
 GET, with
-.Ar channel .
+.Ar page .
 The stream of events, like that of
 .Cm events ,
-of the terminal on that channel.
-A terminal has one stream once it is opened; another, or one before,
-is refused with 409, and the stream opens no terminal.
+for all the page's terminals.
+Each event except attached has an id, its number among the page's
+events, and names its terminal by
+.Ar channel .
 A ready event, with
-.Ar channel ,
 .Ar label
 and
 .Ar rtable ,
 which is -1 for the user's own, comes once
 .Xr nsh 8
 runs.
-Then out events carry what
+Then out events carry
+.Ar data ,
+what
 .Xr nsh 8
 writes, in base64, as it arrives.
 At the end, an end event has
 .Ar text ,
 which says why the terminal ended.
-The stream is sent only as fast as the browser reads it, and nothing
-in it is dropped.
-The terminal ends when its stream ends, when
+A terminal is read only while fewer than 4 of its events wait for the
+browser, so the terminals take turns and nothing is dropped.
+.Pp
+A page has one such stream: a new one replaces the old one, which
+ends.
+The last 128 KB of the page's events are kept.
+A stream asked for with a Last-Event-ID, as a browser asks when it
+reconnects, begins with the kept events after that one.
+A terminal ends, with
+.Dq output lost while the page was away ,
+if some of its events after that one were not kept.
+Then an attached event has
+.Ar channels ,
+the page's terminals, and
+.Ar upto ,
+the last channel given to the login: a terminal of the page on a
+channel up to that one that is not listed has ended.
+The stream opens no terminal.
+When the stream ends, the page's open terminals wait 30 seconds for
+another, and are not read meanwhile.
+A page with neither a stream nor a terminal is forgotten 30 seconds
+later, with its events, so a stream that comes back within that time
+still learns how its last terminal ended.
+.Pp
+A terminal ends when
 .Xr nsh 8
-ends, when it is closed, or when the user logs out.
+ends, when it is closed, when its page has had no stream for 30
+seconds, or when the user logs out.
 .It Cm type
 POST, with
-.Ar channel ;
+.Ar page
+and
+.Ar channel ,
+the page's;
 .Ar seq ,
 the frame's sequence, from 1;
 .Ar data ,
@@ -654,12 +693,17 @@ refused with 503 and none of it is taken, so that it can be sent
 again.
 .It Cm close
 POST, with
+.Ar page
+and
 .Ar channel .
-Ends the terminal on that channel and its stream, whether it is
-reserved, opening or running; an open of it not yet asked of
-.Nm nshd
-is not asked.
-A channel whose terminal has ended is closed already.
+Ends the page's terminal on that channel, whether it is reserved,
+opening or running, and the page's stream reports that it ended; if
+its open has not yet been sent to
+.Nm nshd ,
+it is not sent.
+A channel whose terminal has ended is closed already; one whose
+terminal is another page's is refused with 404, so a page left from an
+earlier login cannot close a terminal of the next one.
 .El
 .Sh ANSWERS
 Each answer except an event stream's is a JSON object.
@@ -685,20 +729,17 @@ Other answers have an
 and an HTTP status that says why:
 .Bl -tag -width "XXX" -offset indent -compact
 .It 400
-a field that is not accepted, parameters that cannot be read, or a body
-whose length is not its Content-Length
+a field that is not accepted, parameters that cannot be read, a body
+whose length is not its Content-Length, or a Last-Event-ID that is not
+a number or names an event the page was never sent
 .It 401
 the user is not logged in, or the login failed
 .It 403
 a request without the header
 .It 404
 an unknown request; a
-.Cm terminal
-or
 .Cm type
-for a terminal that does not exist or does not yet run, as for a
-.Cm type ;
-or an
+for a terminal that does not exist or does not yet run; or an
 .Cm open
 or a
 .Cm close
@@ -708,8 +749,7 @@ the wrong method
 .It 409
 an
 .Cm open
-asked again with other fields, a stream of a terminal not yet opened
-or a second one, or a frame typed out of its sequence
+asked again with other fields, or a frame typed out of its sequence
 .It 410
 an
 .Cm open
@@ -726,7 +766,8 @@ parameters over 16384 bytes
 .It 503
 .Nm nshd
 does not answer, too many users are logged in, a user has too many
-requests waiting or too many terminals, or too many rules are arriving
+requests waiting, too many terminals or too many pages, or too many
+rules are arriving
 .El
 .Sh LIMITS
 A user's requests go to
