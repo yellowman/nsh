@@ -19,10 +19,10 @@
 
 /*
  * vmd(8)'s control socket and messages, as show vmd status (vmdfacts.c)
- * and vmd disable (vmdrun.c) use them; include after <imsg.h>. vmd's
- * proc.h and vmd.h are in its source, and vmd.h needs vmm(4)'s
- * <machine/vmmvar.h>, so the parts nshd uses are copied here as
- * proc.h 1.32, vmd.h 1.155 and <dev/vmm/vmm.h> 1.16 have them; copy
+ * and vmd disable and reload (vmdrun.c) use them; include after
+ * <imsg.h>. vmd's proc.h and vmd.h are in its source, and vmd.h needs
+ * vmm(4)'s <machine/vmmvar.h>, so the parts nshd uses are copied here
+ * as proc.h 1.32, vmd.h 1.155 and <dev/vmm/vmm.h> 1.16 have them; copy
  * them again when vmd changes.
  */
 
@@ -66,6 +66,10 @@ enum imsg_type {
 	IMSG_VMDOP_GET_INFO_VM_REQUEST,
 	IMSG_VMDOP_GET_INFO_VM_DATA,
 	IMSG_VMDOP_GET_INFO_VM_END_DATA,
+	IMSG_VMDOP_LOAD,
+	IMSG_VMDOP_RECEIVE_VMM_FD,
+	IMSG_VMDOP_RECEIVE_PSP_FD,
+	IMSG_VMDOP_RELOAD,
 };
 
 struct vmop_info_result {

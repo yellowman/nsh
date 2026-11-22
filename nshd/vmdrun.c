@@ -56,6 +56,7 @@ struct vmdrec {
 
 int vmd_enable(int, char **, ...);
 int vmd_disable(int, char **, ...);
+int vmd_reload(int, char **, ...);
 
 static struct kinfo_proc *vmd_procs(size_t *);
 static int vmd_parent(struct kinfo_proc *, size_t, struct kinfo_proc *);
@@ -447,7 +448,7 @@ vmd_disable(int argc, char **argv, ...)
 		return -1;
 	/* what it cannot tell is not nshd's vmd's end */
 	if (r == 1) {
-		printf("%% vmd: not disabled; %s is kept\n", VMD_RECORD);
+		printf("%% vmd: not disabled\n");
 		return -1;
 	}
 	if (mine == 0) {
@@ -465,4 +466,51 @@ vmd_disable(int argc, char **argv, ...)
 	printf("%% vmd: nshd does not stop a running vmd; process %d keeps "
 	    "running\n", mine);
 	return -1;
+}
+
+/* vmd reload: nshd's vmd reads its configuration again; -1 if not */
+int
+vmd_reload(int argc, char **argv, ...)
+{
+	struct imsgbuf	 ib;
+	struct imsg	 imsg;
+	pid_t		 mine, other;
+	int		 fd, err, r = -1;
+
+	/* one nshd cannot tell is its own is no vmd to reload */
+	if (vmd_find(&mine, &other) != 0)
+		return -1;
+	if (other != 0) {
+		printf("%% vmd: process %d is a vmd nshd did not start, and "
+		    "may own the control socket\n", other);
+		return -1;
+	}
+	if (mine == 0) {
+		printf("%% vmd: nshd's vmd is not running\n");
+		return -1;
+	}
+	if ((fd = vmd_control(mine)) == -1)
+		return -1;
+	if (imsgbuf_init(&ib, fd) == -1) {
+		printf("%% vmd: %s\n", strerror(errno));
+		close(fd);
+		return -1;
+	}
+	if (imsg_compose(&ib, IMSG_VMDOP_RELOAD, 0, 0, -1, NULL, 0) == -1 ||
+	    imsgbuf_flush(&ib) == -1)
+		printf("%% vmd: %s\n", strerror(errno));
+	else if ((err = vmd_next(fd, &ib, &imsg)) != 0)
+		vmd_said(err);
+	else {
+		if (imsg_get_type(&imsg) == IMSG_CTL_OK)
+			r = 0;
+		else if (imsg_get_type(&imsg) == IMSG_CTL_FAIL)
+			printf("%% vmd: the reload failed; vmd logs why\n");
+		else
+			vmd_said(VMD_UNREAD);
+		imsg_free(&imsg);
+	}
+	imsgbuf_clear(&ib);
+	close(fd);
+	return r;
 }

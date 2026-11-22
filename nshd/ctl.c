@@ -58,6 +58,7 @@ int pf_enable(int, char **, ...);
 int pf_disable(int, char **, ...);
 int vmd_enable(int, char **, ...);
 int vmd_disable(int, char **, ...);
+int vmd_reload(int, char **, ...);
 static int pf_set(int);
 
 /* subroutines */
@@ -735,7 +736,8 @@ struct ctl ctl_ldap[] = {
 
 /*
  * vmd, one for the host, in routing table 0. Its configuration and state
- * need admin; nshd runs only its own vmd, and none on a VM guest.
+ * need admin, and reload is an operation; nshd runs only its own vmd, and
+ * none on a VM guest.
  */
 struct ctl ctl_vmd[] = {
 	{ "enable",         "enable VMD and start its VMs",
@@ -748,6 +750,8 @@ struct ctl ctl_vmd[] = {
 	    call_editor, 0, T_HANDLER_TEST },
 	{ "check-config",   "test the VMD config the last commit wrote",
 	    { NULL }, { NULL }, NULL, 0, T_TEST },
+	{ "reload",         "apply the VMD config the last commit wrote",
+	    { NULL }, { NULL }, vmd_reload, 0, T_HANDLER_OP },
 	{ NULL, NULL, { NULL }, { NULL }, NULL, 0, 0 }
 };
 
@@ -803,6 +807,7 @@ ctl_run(struct daemons *d, struct ctl *x, char **fillargs, int table)
 	switch(x->type) {
 		/* fill_tmpfile will return 0 if tmpfile or args are NULL */
 	case T_HANDLER:
+	case T_HANDLER_OP:
 		/* pointer to handler routine, fill main args */
 		nargs = fill_tmpfile(fillargs, tmpfile, tmp_args);
 		/* bump NOPTFILL when adding more arguments */
@@ -1146,7 +1151,8 @@ ctl_op(char *daemon, char *action)
 	x = (struct ctl *)genget(action, (char **)d->table, sizeof(struct ctl));
 	if (x == NULL || Ambiguous(x))
 		return 0;
-	return (x->type == T_EXEC || x->type == T_TEST) && x->flag_x == 0;
+	return (x->type == T_EXEC || x->type == T_TEST ||
+	    x->type == T_HANDLER_OP) && x->flag_x == 0;
 }
 
 /*
@@ -1209,7 +1215,8 @@ daemon_apply(const struct argcmd *c, int set, const struct facts_value *v,
 	for (n = 0; d->table[n].name != NULL; n++)
 		;
 	x = v[1].v.i < n ? &d->table[v[1].v.i] : NULL;
-	if (x == NULL || x->type != T_EXEC || x->flag_x != 0) {
+	if (x == NULL || (x->type != T_EXEC && x->type != T_HANDLER_OP) ||
+	    x->flag_x != 0) {
 		printf("%% nshd: %s has no operation %lld\n", d->name,
 		    (long long)v[1].v.i);
 		return -1;
@@ -1219,6 +1226,8 @@ daemon_apply(const struct argcmd *c, int set, const struct facts_value *v,
 		    d->name, rtable);
 		return -1;
 	}
+	if (ctl_guest(d->name))
+		return -1;
 	argv[0] = d->name;
 	argv[1] = x->name;
 	for (argc = 2; argc < NOPTFILL + 1 && v[argc].type != FACT_NONE;
@@ -1343,7 +1352,8 @@ void
 ctl_runs(struct ctl *x, int *out, int *conf)
 {
 	*out = *conf = 0;
-	if ((x->type == T_EXEC || x->type == T_TEST) && x->flag_x == 0) {
+	if ((x->type == T_EXEC || x->type == T_TEST ||
+	    x->type == T_HANDLER_OP) && x->flag_x == 0) {
 		*out = RUN_OP;
 		if (!ctl_cand_takes(x))
 			*conf = RUN_OP;

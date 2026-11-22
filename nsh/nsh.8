@@ -4578,7 +4578,7 @@ command, the syntax is documented in
 .Pp
 .Tg vmd
 .Ic vmd
-.Op Cm \&? | enable | disable | edit | check-config
+.Op Cm \&? | enable | disable | edit | check-config | reload
 .Pp
 Configure
 .Xr vmd 8 ,
@@ -4643,19 +4643,34 @@ An undo or rollback that would disable vmd fails in the same way, and
 is not done.
 .Pp
 Enabling or disabling vmd needs the admin permission.
-nshd does not yet reload vmd: once vmd runs, a
+.Pp
+Once vmd runs, a
 .Cm commit
 writes a new configuration, but vmd keeps the one it read when it
 started.
+.Cm reload
+has nshd's vmd read its configuration again, as
+.Ic vmctl reload
+does: vmd removes each VM that has stopped, reads the configuration
+again, and starts each VM that the configuration says to start and
+that is not running; a running VM keeps the settings it started with.
+nshd asks only its own vmd, on a control socket that its vmd created,
+and refuses while its vmd is not running or a vmd that nshd did not
+start runs.
+Like
+.Cm check-config ,
+.Cm reload
+is an operation, and needs the operate permission even in configure.
 .Pp
 OpenBSD does not support VMs inside a VM.
 On a VM guest, where
 .Va machdep.vmmode
 says anything but host, nshd refuses vmd:
 .Cm edit ,
-.Cm enable
-and
+.Cm enable ,
 .Cm check-config
+and
+.Cm reload
 say why, and a
 .Cm commit
 that adds or changes vmd's configuration, or enables vmd, is refused.

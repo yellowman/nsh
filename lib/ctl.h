@@ -125,6 +125,8 @@ int ctl_setrules(int, char *, size_t, int);
 #define T_EXEC          3
 /* system runs its edit's test, of the rules the last commit wrote */
 #define T_TEST          4
+/* an operation, as T_EXEC, by a handler in place of a program */
+#define T_HANDLER_OP    5
 struct daemons {
         char *name;
         char *propername;
