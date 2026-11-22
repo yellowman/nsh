@@ -124,6 +124,8 @@ static Command owntab[] = {
 	{ "logger",	loggerhelp,	CMPL0 0, 0, logger, 0, 0, 0, 0 },
 	{ "halt",	halthelp,	CMPL0 0, 0, halt, 1, 0, 0, 0 },
 	{ "powerdown",	powerdownhelp,	CMPL0 0, 0, powerdown, 1, 0, 0, 0 },
+	{ "vm",		vmhelp,		CMPL(t) (char **)vmtab,
+	    sizeof(struct ghs), vmcmd, 1, 0, 0, 0 },
 	{ "verbose",	verbosehelp,	CMPL0 0, 0, doverbose, 0, 0, 1, 0 },
 	{ "editing",	editinghelp,	CMPL0 0, 0, doediting, 0, 0, 1, 0 },
 	{ "configure",	confighelp,	CMPL0 0, 0, doconfig, 1, 0, 1, 0 },

@@ -1113,6 +1113,21 @@ powerdown(int argc, char **argv, ...)
 	return do_reboot(RB_POWERDOWN);
 }
 
+/* vm start|stop|pause|unpause VM: nshd asks vmd as the user */
+int
+vmcmd(int argc, char **argv, ...)
+{
+	struct ghs *a;
+
+	if (argc != 3 || (a = (struct ghs *)genget(argv[1], (char **)vmtab,
+	    sizeof(struct ghs))) == NULL || Ambiguous(a)) {
+		printf("%% vm start|stop|pause|unpause <VM>\n");
+		return -1;
+	}
+	argv[1] = a->name;
+	return op_ask("vm", argc, argv, 0);
+}
+
 /*
  * Show wrappers
  */

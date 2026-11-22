@@ -197,6 +197,7 @@ args_applyfn	brport_apply, brval_apply, brproto_apply, brrule_apply,
 args_parsefn	brstatic_parse, brprotect_parse, brtagged_parse;
 args_applyfn	intcarp_apply, intcpass_apply, intcnode_apply, intcdev_apply;
 args_applyfn	daemon_apply;
+args_applyfn	vm_apply;
 args_parsefn	daemon_parse;
 args_applyfn	intnwkey_apply, intwpakey_apply, intwpa_apply, intwpalist_apply,
 		intjoin_apply, intchan_apply, intnwflag_apply, inttxpower_apply,

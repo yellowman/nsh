@@ -36,6 +36,7 @@ extern struct prot1 systatcs[];
 int show_help(int, char **, ...);
 Command *getcmd(char *);
 extern Menu showlist[];
+extern struct ghs vmtab[];
 int makeargv(void);
 extern pid_t child;
 extern int	nsh_setrtable(int);

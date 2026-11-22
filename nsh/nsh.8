@@ -337,6 +337,9 @@ and
 and, in configure,
 .Cm group Ar group-name Cm carpdemote .
 Their output is not paged, and Control-C stops it.
+.Ic vm ,
+which starts, stops, pauses or unpauses a VM, is an operation too, but
+runs as the user.
 Operate also allows
 .Ic ping ,
 .Ic traceroute
@@ -7032,6 +7035,35 @@ e.g. power the system down
 nsh> powerdown
 Proceed with powerdown? [yes/no] yes
 % Shutdown initiated
+.Ed
+.Pp
+.Tg vm
+.Ic vm
+.Cm start | stop | pause | unpause
+.Ar VM
+.Pp
+Have
+.Xr vmd 8
+start, stop, pause or unpause the VM whose name or id is
+.Ar VM .
+.Xr nshd 8
+asks vmd as the session's user, so vmd allows or refuses the action as
+it would for that user running
+.Xr vmctl 8 .
+.Cm stop
+asks the VM to shut down and does not wait for it.
+.Cm pause
+and
+.Cm unpause
+wait until vmd lists the VM as paused, or no longer paused, for up to
+five seconds.
+The command needs the operate permission, and nshd refuses it on a VM
+guest, as it refuses vmd.
+.Pp
+E.g. start the VM called www
+.Bd -literal -offset indent
+nsh> vm start www
+% VM www started, tty /dev/ttyp3
 .Ed
 .Pp
 .Tg logger

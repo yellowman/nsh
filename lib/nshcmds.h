@@ -60,6 +60,7 @@ int telnet(int, char **, ...);
 int nreboot(int, char **, ...);
 int halt(int, char **, ...);
 int powerdown(int, char **, ...);
+int vmcmd(int, char **, ...);
 int doconfig(int, char **, ...);
 
 /* and their help */
@@ -70,4 +71,4 @@ extern char verbosehelp[], editinghelp[], confighelp[], rollbackhelp[];
 extern char loggerhelp[], whohelp[], dohelp[], setenvhelp[];
 extern char unsetenvhelp[], saveenvhelp[], shellhelp[], commithelp[];
 extern char nreboothelp[], halthelp[], powerdownhelp[], helphelp[];
-extern char manhelp[];
+extern char manhelp[], vmhelp[];

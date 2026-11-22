@@ -421,9 +421,21 @@ on its control socket from a child that runs as the session's user, so
 the socket decides whether that user may ask.
 The child sends its answer to system as records, and system passes on
 only VMs and messages.
+.Cm vm start ,
+.Cm stop ,
+.Cm pause
+and
+.Cm unpause
+ask vmd in such a child, so vmd decides what that user may do: a name
+goes to vmd as a name, and digits as an id, as
+.Xr vmctl 8
+reads them.
+vmd answers a pause or unpause to the client that started the VM, so
+the child asks for vmd's list of VMs instead, until it shows the VM
+paused, or no longer paused, for up to five seconds.
 On a VM guest, as
 .Va machdep.vmmode
-says, system starts no child for it, nor for vmd's check-config, and
+says, system starts no child for them, nor for vmd's check-config, and
 says why.
 pf's log comes from
 .Xr tcpdump 8 ,

@@ -29,6 +29,8 @@
 #include <sys/sysctl.h>
 #include <sys/un.h>
 
+#include <net/if.h>
+
 #include <errno.h>
 #include <fcntl.h>
 #include <imsg.h>

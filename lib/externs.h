@@ -813,6 +813,7 @@ char *saved_read(size_t *);
 int parser_diff(char *, size_t, char *, size_t, char *, int);
 /* operations, which nshd's system runs */
 #define OP_DIFFERS	3	/* an operation's status: what it compared differs */
+#define OP_RUNNING	4	/* vm start's status: VM already running */
 int saved_text(FILE *);
 int saved_first(void);
 int commit_problems(struct cnode *, struct cnode *);

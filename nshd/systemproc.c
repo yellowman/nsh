@@ -213,13 +213,15 @@
  * kinds of stream, besides a show's (FACTS_*): an operation's output, a
  * log file, or a log file followed again after it was rotated; an
  * operation's output for a session that may not see password hashes,
- * with any hash it prints removed; and a log file from more of its past
+ * with any hash it prints removed; a log file from more of its past; and
+ * vm's output, as the session's user
  */
 #define SYS_OPERATION	4
 #define SYS_LOG		5
 #define SYS_LOG_AGAIN	6
 #define SYS_OPERATION_HIDDEN 7
 #define SYS_LOG_PAST	8
+#define SYS_VM		9
 #define LOG_TAIL	2048	/* a log's last bytes, printed first */
 #define LOG_PAST	65536	/* or these, for SYS_LOG_PAST */
 #define LOG_TURNED	4	/* child's exit status: the log was rotated */
@@ -1496,7 +1498,7 @@ struct op_values {
 	struct facts_value	 v[ARGS_MAX];
 };
 static struct op_values	*op_next;	/* the operation a child runs */
-static struct passwd	*vmd_as;	/* whom show vmd status's child is */
+static struct passwd	*vmd_as;	/* children for vmd run as this user */
 
 /* a record of an operation's values, kept if its row takes them */
 static void
@@ -1521,6 +1523,7 @@ system_op(uint32_t id, struct nshd_sysop *so)
 	struct client	*cl;
 	struct facts_in	 in;
 	struct op_values x;
+	uid_t		 uid;
 	int		 perms;
 
 	printed(NULL);
@@ -1529,7 +1532,7 @@ system_op(uint32_t id, struct nshd_sysop *so)
 		    "gone\n");
 		return;
 	}
-	perms = system_whom(cl, NULL);
+	perms = system_whom(cl, &uid);
 	if (!system_may(perms, LOGIN_OPERATE, "operate")) {
 		system_printed(id, 1);
 		return;
@@ -1549,6 +1552,22 @@ system_op(uint32_t id, struct nshd_sysop *so)
 	if (ops[so->row].apply == daemon_apply &&
 	    ctl_tests(x.v[0].v.i, x.v[1].v.i)) {
 		system_check(id, x.v[0].v.i, so->rtable);
+		return;
+	}
+	/* vm's actions run as the session's user, not on a VM guest */
+	if (ops[so->row].apply == vm_apply) {
+		if (ctl_guest("vmd")) {
+			system_printed(id, 1);
+			return;
+		}
+		if ((vmd_as = getpwuid(uid)) == NULL) {
+			system_end(id, 1, "%% nshd: no user %u\n", uid);
+			return;
+		}
+		op_next = &x;
+		system_stream(id, SYS_VM, NULL, 0);
+		op_next = NULL;
+		vmd_as = NULL;
 		return;
 	}
 	op_next = &x;
@@ -2102,7 +2121,7 @@ system_stream(uint32_t id, int op, char **argv, int table)
 		fatal(NULL);
 	s->id = id;
 	s->exits = op == SYS_OPERATION || op == SYS_OPERATION_HIDDEN ||
-	    op == FACTS_VMD;
+	    op == SYS_VM || op == FACTS_VMD;
 	s->text = op == SYS_LOG || op == SYS_LOG_PAST || (op == FACTS_PROGRAM &&
 	    strcmp(argv[0], TCPDUMP) == 0);
 	if (op == SYS_LOG || op == SYS_LOG_PAST)
@@ -2193,6 +2212,18 @@ system_child(int fd, int op, char **argv, int table)
 		}
 		r = op_run(op_next->so->row, op_next->so->set, op_next->v,
 		    op_next->so->ifname, op == SYS_OPERATION_HIDDEN, table);
+		fflush(stdout);
+		_exit(r == -1 ? 1 : r);
+	case SYS_VM:
+		/* vmd's start or stop, as the session's user (vm_apply()) */
+		if (setusercontext(NULL, vmd_as, vmd_as->pw_uid,
+		    LOGIN_SETGROUP | LOGIN_SETUSER) == -1) {
+			printf("%% nshd: cannot become %s\n", vmd_as->pw_name);
+			fflush(stdout);
+			_exit(1);
+		}
+		r = op_run(op_next->so->row, op_next->so->set, op_next->v,
+		    op_next->so->ifname, 0, 0);
 		fflush(stdout);
 		_exit(r == -1 ? 1 : r);
 	case FACTS_VMD:

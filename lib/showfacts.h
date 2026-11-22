@@ -201,6 +201,7 @@ enum { VM_ID, VM_NAME, VM_STATE, VM_PID, VM_VCPUS, VM_MEMORY, VM_USED,
     VM_UID, VM_OWNER, VM_GID, VM_GROUP, VM_NFIELDS };
 enum { VMS_STOPPED, VMS_RUNNING, VMS_PAUSED, VMS_STOPPING, VMS_WAITING,
     VMS_UNKNOWN };
+enum { VMA_START, VMA_STOP, VMA_PAUSE, VMA_UNPAUSE };	/* vm's actions */
 #define VM_NAMELEN	64	/* a VM's name, VMM_MAX_NAME_LEN with its NUL */
 
 enum { FLOW_SRC, FLOW_SRCMASK, FLOW_SRCPORT, FLOW_DST, FLOW_DSTMASK,
@@ -288,6 +289,7 @@ int	 daemons_facts(struct facts_out *, int);
 void	 daemons_render(struct frec *, int);
 int	 vm_named(const char *);
 int	 vmd_facts(struct passwd *, const char *);
+int	 vmd_op(int, const char *);
 void	 vms_render(struct frec *, int);
 int	 hostname_facts(struct facts_out *);
 void	 hostname_render(struct frec *);

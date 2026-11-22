@@ -711,12 +711,22 @@ static const struct arg flushverbose_args[] = {
 	{ NULL }
 };
 
+/* vm's actions (vm_apply()), as vmctl names them */
+static const struct argkey vm_actions[] = {
+	{ "start",	VMA_START },
+	{ "stop",	VMA_STOP },
+	{ "pause",	VMA_PAUSE },
+	{ "unpause",	VMA_UNPAUSE },
+	{ NULL }
+};
+
 /*
  * The operations nshd's system runs, as root, for a privileged session:
  * those above; flush, except help and history, which nsh runs; a
  * daemon's action that runs a program and does not change its
  * configuration (daemon_cmd); an interface's bssid, setpuk and chgpin;
- * and a group's carp demotion counter, as group or no group sets it.
+ * a group's carp demotion counter, as group or no group sets it; and
+ * vm's actions, as the session's user (vm_apply()).
  * The session's frontend parses nsh's words for one (op_parse()), and
  * system checks the values with args_check() and runs them (op_run())
  */
@@ -779,6 +789,12 @@ const struct argcmd ops[] = {
 		{ "action",	ARG_NUM, 0, INT_MAX },
 		{ "words",	ARG_WORD, 1, sizeof(line) - 1, ARG_OPT, NULL,
 		    NOPTFILL - 1 },
+		{ NULL } } },
+	{ "vm", .flags = CF_SET, .apply = vm_apply,
+	  .args = ARGS{
+		{ "action",	ARG_NUM, 0, nitems(vm_actions) - 2, 0,
+		    vm_actions },
+		{ "vm",		ARG_WORD, 1, VM_NAMELEN - 1 },
 		{ NULL } } },
 };
 const size_t nops = nitems(ops);
@@ -916,6 +932,20 @@ op_crontab(const struct argcmd *c, int set, const struct facts_value *v,
 		return -1;
 	}
 	return 0;
+}
+
+/*
+ * Ask vmd as the session's user, so vmd decides who may: -1 if it fails,
+ * OP_RUNNING if the VM to start is already running
+ */
+int
+vm_apply(const struct argcmd *c, int set, const struct facts_value *v,
+    char *ifname, int ifs, struct cand *cand, int rtable)
+{
+	char vm[VM_NAMELEN];
+
+	args_string(&v[1], vm, sizeof(vm));
+	return vmd_op(v[0].v.i, vm);
 }
 
 /*
@@ -2201,6 +2231,8 @@ Command cmdtab[] = {
 	{ "logger",     loggerhelp,     CMPL0 0, 0, 0,             0, 0, 0, 0 },
 	{ "halt",	halthelp,	CMPL0 0, 0, 0,		1, 0, 0, 0 },
 	{ "powerdown",	powerdownhelp,	CMPL0 0, 0, 0,		1, 0, 0, 0 },
+	{ "vm",		vmhelp,		CMPL(t) (char **)vmtab,
+	    sizeof(struct ghs), 0,	1, 0, 0, 0 },
 	{ "verbose",	verbosehelp,	CMPL0 0, 0, 0,		0, 0, 1, 0 },
 	{ "editing",	editinghelp,	CMPL0 0, 0, 0,		0, 0, 1, 0 },
 	{ "configure",	confighelp,	CMPL0 0, 0, 0,		1, 0, 1, 0 },
