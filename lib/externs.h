@@ -522,6 +522,7 @@ int admin_may(char *, int, int);
 int admin_test(char *, char *, size_t);
 int admin_rules(int, int, char *, size_t);
 int admin_cleared(char *);
+int admin_state(int);
 struct facts_value;
 int login_admin(int, const struct facts_value *);
 
@@ -847,3 +848,6 @@ int rollback_heads_kept(struct rollback_head *);
 int script_make(struct cnode *, struct cnode *, struct script *, int);
 int script_run(struct script *);
 void script_free(struct script *);
+
+/* vmdrun.c */
+int vmd_find(pid_t *, pid_t *);

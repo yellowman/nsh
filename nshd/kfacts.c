@@ -18,8 +18,8 @@
  * What configure private reads of the kernel: from the kernel, or in
  * nshd's config from system's last snapshot (kfacts_set()). Its
  * handlers read only these: interfaces, cloners, routing tables,
- * dhcpleased, machdep.vmmode and the taps vmd holds. kfacts_scan()
- * reads them all, for system to send.
+ * dhcpleased, machdep.vmmode, the taps vmd holds and a vmd nshd did not
+ * start. kfacts_scan() reads them all, for system to send.
  */
 
 #include <sys/types.h>
@@ -40,6 +40,7 @@
 #include <net80211/ieee80211_ioctl.h>
 #include <errno.h>
 #include <ifaddrs.h>
+#include <limits.h>
 #include <pwd.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -499,6 +500,19 @@ held_dev(void *h, char *port)
 	return vmd_holds(h, port);
 }
 
+/* pid of a vmd nshd did not start (vmd_find()), or 0 */
+int
+kf_vmdother(void)
+{
+	pid_t mine, other;
+
+	if (kf != NULL)
+		return kf->vmdother;
+	if (vmd_find(&mine, &other) == -1)
+		return 0;
+	return other;
+}
+
 /*
  * Is this machine a VM guest, as machdep.vmmode says (vm_guest())? The
  * kernel's word if so, such as "guest" or "SEV", else NULL
@@ -625,6 +639,7 @@ kfacts_scan(void)
 	struct kif *ki;
 	struct vmdheld h;
 	size_t n;
+	pid_t mine, other;
 	int i, s, saved;
 
 	if ((k = calloc(1, sizeof(*k))) == NULL)
@@ -650,9 +665,10 @@ kfacts_scan(void)
 		k->rtables[i] = k_rtable(i);
 	k->dhcpleased = dhcpleased_is_running();
 	vmmode(k->vmmode, sizeof(k->vmmode));
-	/* a snapshot needs what vmd holds, and the switches it is in */
-	if (vmd_held(&h) == -1)
+	/* a snapshot needs which vmds run, what vmd holds, and its switches */
+	if (vmd_find(&mine, &other) == -1 || vmd_held(&h) == -1)
 		goto fail;
+	k->vmdother = other;
 	for (n = 0; n < k->nifs; n++) {
 		ki = &k->ifs[n];
 		ki->vmd = vmd_holds(&h, ki->name);
@@ -864,6 +880,7 @@ static const struct facts_kind kind_rtable = { "krtable", krfields,
 static const struct facts_field kdfields[] = {
 	{ "dhcpleased",	FACT_U64 },
 	{ "vmmode",	FACT_STRING },
+	{ "vmdother",	FACT_U64 },
 };
 static const struct facts_kind kind_daemons = { "kdaemons", kdfields,
 	nitems(kdfields) };
@@ -941,6 +958,8 @@ kfacts_emit(struct facts_out *o, struct kfacts *k)
 	facts_u64(&v[0], k->dhcpleased);
 	if (k->vmmode[0] != '\0')
 		facts_string(&v[1], k->vmmode);
+	if (k->vmdother != 0)
+		facts_u64(&v[2], k->vmdother);
 	return facts_record(o, &kind_daemons, v);
 }
 
@@ -1068,6 +1087,11 @@ kfacts_record(void *arg, const struct facts_template *t,
 		if ((f = facts_get(v, map, 1, FACT_STRING)) != NULL &&
 		    kf_str(f, k->vmmode, sizeof(k->vmmode)) == -1)
 			goto bad;
+		if ((f = facts_get(v, map, 2, FACT_U64)) != NULL) {
+			if (f->v.u > INT_MAX)
+				goto bad;
+			k->vmdother = f->v.u;
+		}
 	} else
 		goto bad;
 	return;

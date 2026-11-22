@@ -301,6 +301,16 @@ A disable's
 may also exit 1, for no such daemon ran.
 .Xr pf 4 Ns 's
 enable and disable succeed only if pf is then on or off.
+.Xr vmd 8 Ns 's
+enable succeeds only if the vmd that
+.Nm
+started is then running, and its disable only once that vmd has
+exited.
+The disable fails if a vmd that
+.Nm
+did not start is running alongside the one it started, or if
+.Nm
+cannot tell whether a running vmd is the one it started.
 .Pp
 .Cm commit check
 stops after the third step, so a candidate the parser can make no
@@ -540,6 +550,12 @@ with
 the read-write socket, mode 0660, group nshadmin
 .It Pa /var/run/nshd.ro.sock
 the read-only socket, mode 0666
+.It Pa /var/run/nshd.vmd
+the process ID and start time of the
+.Xr vmd 8
+that
+.Nm
+started
 .It Pa /var/db/nsh/nshrc
 the saved configuration, root's
 .It Pa /var/db/nsh/nshrc.N

@@ -4578,7 +4578,7 @@ command, the syntax is documented in
 .Pp
 .Tg vmd
 .Ic vmd
-.Op Cm \&? | edit | check-config
+.Op Cm \&? | enable | disable | edit | check-config
 .Pp
 Configure
 .Xr vmd 8 ,
@@ -4588,40 +4588,79 @@ configuration is documented in
 .Xr vm.conf 5 .
 .Pp
 .Cm edit
-edits the candidate's rules, as
+edits the candidate's vmd configuration, as
 .Ic pf edit
-does, and
+does with pf's rules.
 .Cm commit
-writes them to
+tests it with vmd -n, run as _nshcheck, then writes it to
 .Pa /var/run/vm.conf.0 ,
-mode 0600, once vmd -n, run as _nshcheck, has tested them.
+mode 0600.
 The test starts no VM.
-It looks up each disk and kernel path the rules name, so a path that
-_nshcheck cannot reach fails the test; nshd does not test it again as
-root.
-Changing vmd's rules needs the admin permission.
+It looks up each disk and kernel path that the configuration names, so
+a path that _nshcheck cannot reach fails the test; nshd does not repeat
+the test as root.
+Changing vmd's configuration needs the admin permission.
 .Pp
 .Cm check-config
-tests the rules that the last
+tests the configuration that the last
 .Cm commit
 wrote, in the same way.
 It is an operation, which needs the operate permission, in configure
 too.
 .Pp
-nshd does not yet start, stop or reload vmd.
+.Cm enable
+starts vmd as
+.Pa /usr/sbin/vmd -f /var/run/vm.conf.0 ,
+and vmd starts the VMs that its configuration says to start.
+nshd records the process ID and start time of the vmd it started in
+.Pa /var/run/nshd.vmd .
+A vmd is nshd's only while the recorded process is still running that
+command.
+If the record cannot be read, or the arguments of the recorded process
+cannot be read, nshd cannot tell whether a vmd run with that command is
+its own, and enabling or disabling vmd fails, keeping the record.
+nshd never starts a second vmd: while a vmd that nshd did not start
+runs, a
+.Cm commit
+that enables vmd is refused, and nshd neither adopts nor stops that
+vmd.
+.Pp
+.Cm disable
+succeeds once nshd's vmd is no longer running.
+nshd does not stop a running vmd: ending vmd ends its VMs, and vmd
+cannot yet promise to start no VM while it exits.
+While nshd's vmd runs, the disable fails and names each VM that is
+running, paused, stopping or waiting to start, as vmd lists them on a
+control socket that nshd's vmd created.
+Stop the VMs with
+.Ic vmctl stop ,
+or from inside each guest, then end vmd outside nsh, as with
+.Xr kill 1
+on the process ID that the failure gives.
+If a vmd that nshd did not start runs alongside nshd's, nshd asks vmd
+nothing.
+An undo or rollback that would disable vmd fails in the same way, and
+is not done.
+.Pp
+Enabling or disabling vmd needs the admin permission.
+nshd does not yet reload vmd: once vmd runs, a
+.Cm commit
+writes a new configuration, but vmd keeps the one it read when it
+started.
 .Pp
 OpenBSD does not support VMs inside a VM.
 On a VM guest, where
 .Va machdep.vmmode
 says anything but host, nshd refuses vmd:
-.Cm edit
+.Cm edit ,
+.Cm enable
 and
 .Cm check-config
 say why, and a
 .Cm commit
-that adds or changes vmd's rules is refused.
-At boot, such rules are a problem that nshd logs, and the boot goes
-on.
+that adds or changes vmd's configuration, or enables vmd, is refused.
+At boot, nshd logs such a configuration as a problem, and the boot
+goes on.
 Where the kernel has no
 .Va machdep.vmmode ,
 as on arm64, nshd offers vmd as it does on a host.

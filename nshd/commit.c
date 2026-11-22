@@ -21,8 +21,8 @@
  * Problems (commit_problems(), check())
  *	What can be found before anything runs: an interface that is
  *	not there, an id or an address twice, rules their test refuses,
- *	vmd on a VM guest, a line naming a vmd tap. A candidate with a
- *	problem is not committed.
+ *	vmd on a VM guest, vmd enable while another vmd runs, a line
+ *	naming a vmd tap. A candidate with a problem is not committed.
  *
  * The script (script_make(), removals(), additions())
  *	Made from two configuration trees alone. It removes lines in the
@@ -160,6 +160,7 @@ static int check_ports(struct cnode *, char *, char *, char *,
 static int check_ids(struct cnode *, char *, char *, struct claims *);
 static int check_rtable(struct cnode *, char *);
 static int check_rules(struct cnode *, struct cnode *, char *);
+static int check_vmd(struct cnode *, struct cnode *);
 static int rules_test(char *, char **, size_t, char *);
 static int ifthere(struct cnode *, char *);
 static int inwords(char *, char *);
@@ -414,7 +415,7 @@ check(struct cnode *was, struct cnode *want)
 	size_t i;
 	int bad = 0;
 
-	bad += check_rules(was, want, NULL);
+	bad += check_rules(was, want, NULL) + check_vmd(was, want);
 	/* a switch removed takes its ports, vmd's too, with it */
 	for (i = 0; (s = conftree_stmt(was, i)) != NULL; i++) {
 		if (!ifblock(s, name, sizeof(name)) || conftree_has(want, s) ||
@@ -610,6 +611,23 @@ check_rtable(struct cnode *want, char *block)
 			return problem("%s: %s, but nothing makes table %d: a "
 			    "route in it, or an interface in rdomain %d", block,
 			    l, id, id);
+	return 0;
+}
+
+/* Refuse a new vmd enable on a VM guest or while another vmd runs */
+static int
+check_vmd(struct cnode *was, struct cnode *want)
+{
+	pid_t other;
+
+	if (!conftree_has(want, "vmd enable") ||
+	    conftree_has(was, "vmd enable"))
+		return 0;
+	if (ctl_guest("vmd"))
+		return 1;
+	if ((other = kf_vmdother()) != 0)
+		return problem("vmd enable: process %d is a vmd nshd did not "
+		    "start; stop it first", other);
 	return 0;
 }
 
@@ -1377,6 +1395,10 @@ edits_admin(struct script *s)
 			break;
 		case EDIT_RULES:
 			if (admin_rules(e.row, rt, p, e.len) == -1)
+				r = -1;
+			break;
+		case EDIT_DAEMON:
+			if (admin_state(e.row) == -1)
 				r = -1;
 			break;
 		}

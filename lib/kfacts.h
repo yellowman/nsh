@@ -56,6 +56,7 @@ struct kfacts {
 	unsigned char	 rtables[256];	/* 1 for each table that exists */
 	int		 dhcpleased;	/* its control socket answers */
 	char		 vmmode[16];	/* machdep.vmmode's word, or "" */
+	int		 vmdother;	/* pid of a vmd not nshd's, or 0 */
 	int		 failed;	/* kfacts_record() could not keep one */
 };
 
@@ -79,6 +80,7 @@ int		 kf_dhcpleased(void);
 const char	*kf_vmguest(void);
 int		 kf_vmd(char *);
 int		 kf_vmdport(char *, char *, size_t);
+int		 kf_vmdother(void);
 int		 kf_hold(void);
 void		 kf_unhold(void);
 

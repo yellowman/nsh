@@ -56,6 +56,8 @@ int start_dhcpd(int, char **, ...);
 int restart_dhcpd(int, char **, ...);
 int pf_enable(int, char **, ...);
 int pf_disable(int, char **, ...);
+int vmd_enable(int, char **, ...);
+int vmd_disable(int, char **, ...);
 static int pf_set(int);
 
 /* subroutines */
@@ -732,12 +734,15 @@ struct ctl ctl_ldap[] = {
 };
 
 /*
- * vmd, one for the host, in routing table 0. Its rules need admin
- * (ADMIN_WHOLE()). vmd -n tests them as NSHD_CHECK_USER, and starts no
- * VM, for a commit and for check-config alike. nshd neither starts nor
- * stops vmd, and refuses it on a VM guest (ctl_guest())
+ * vmd, one for the host, in routing table 0. Its configuration and state
+ * need admin; nshd runs only its own vmd, and none on a VM guest.
  */
 struct ctl ctl_vmd[] = {
+	{ "enable",         "enable VMD and start its VMs",
+	    { VMD, "-f", REQTEMP, NULL }, { NULL }, vmd_enable, DB_X_ENABLE,
+	    T_HANDLER },
+	{ "disable",        "disable VMD, once it is not running",
+	    { NULL }, { NULL }, vmd_disable, DB_X_DISABLE, T_HANDLER },
 	{ "edit",           "edit, test and stage VMD config",
 	    { "vmd", NULL }, { VMD, "-nf", REQTEMP, NULL },
 	    call_editor, 0, T_HANDLER_TEST },
@@ -1264,6 +1269,8 @@ ctl_cand(struct daemons *d, struct ctl *x, char **fillargs, struct cand *cand)
 	switch (x->flag_x) {
 	case DB_X_ENABLE:
 	case DB_X_ENABLE_DEFAULT:
+		if (ctl_guest(c->name))
+			return -1;
 		if (cand_setting(cand, ST_DEFAULT, "%s disable",
 		    c->name) == -1 ||
 		    cand_setting(cand, ST_ON, "%s %s", c->name, enable) == -1)
@@ -1826,6 +1833,17 @@ admin_cleared(char *name)
 		return 0;
 	printf("%% Commit refused: changing %s's rules needs the admin "
 	    "permission\n", d->name);
+	return -1;
+}
+
+/* A commit without admin may not enable or disable vmd; -1 after saying why */
+int
+admin_state(int d)
+{
+	if (!admin_limited || ctl_daemons[d].table != ctl_vmd)
+		return 0;
+	printf("%% Commit refused: enabling or disabling %s needs the admin "
+	    "permission\n", ctl_daemons[d].name);
 	return -1;
 }
 
