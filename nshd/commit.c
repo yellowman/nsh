@@ -2336,12 +2336,12 @@ rollback_heads_kept(struct rollback_head *h)
 }
 
 /*
- * nshd's save: the running configuration, as conf() writes it, written
- * to SAVED, readable by root alone, whole and on disk, or not at all: 1
- * if it was, else 0 after saying why
+ * save what the commit verified, or read what runs for a save on its
+ * own. SAVED is readable by root alone, whole and on disk, or not
+ * replaced at all: 1 on success, else 0 after saying why
  */
 int
-saved_write(void)
+saved_write(const char *text, size_t len)
 {
 	char tmp[] = SAVED ".XXXXXXXXXX";
 	FILE *f;
@@ -2361,7 +2361,7 @@ saved_write(void)
 		unlink(tmp);
 		return 0;
 	}
-	if (conf(f) == -1) {
+	if (text != NULL ? fwrite(text, 1, len, f) != len : conf(f) == -1) {
 		printf("%% Unable to save configuration\n");
 		fclose(f);
 		unlink(tmp);

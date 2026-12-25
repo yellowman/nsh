@@ -144,6 +144,7 @@
  *	TEXT, FACTS	An answer's output.
  *	END		An answer's end, with its result.
  *	BEGUN		BEGIN's commit is recorded, and begun.
+ *	VERIFIED	How the commit ended, followed by its snapshot.
  *	REVOKING	Login users or classes are about to change:
  *			which sessions lose what. system waits for GO.
  *	NOTICE		Unasked: an unconfirmed commit was rolled back.
@@ -351,6 +352,8 @@ struct begun {
 	struct nshd_apply	 apply;		/* its script's clears */
 	char			*before;	/* running config at BEGIN */
 	size_t			 beforelen;
+	char			*verified;	/* what ran after the script */
+	size_t			 verifiedlen;
 	struct record		*rec;		/* the commit record then */
 	struct nshd_began	 ans;		/* the parser's reading of it */
 	struct login_line	*logins;	/* those it wants, if it */
@@ -563,7 +566,7 @@ static void	config_gone(const char *, ...)
 static void	system_drained(void);
 static int	system_said(uint32_t);
 static void	system_tell(uint32_t, uint32_t, const void *, size_t);
-static void	system_snapshot(uint32_t, int);
+static void	system_snapshot(uint32_t, int, char *, size_t);
 static void	system_show(uint32_t, struct nshd_sysshow *);
 static void	system_op(uint32_t, struct nshd_sysop *);
 static int	system_may(int, int, const char *);
@@ -662,7 +665,7 @@ static void	system_job_end(struct job *, int32_t);
 static void	records_start(void);
 static void	records_read(struct job *, int32_t);
 static char	*file_read(int, size_t, size_t *);
-static int	logins_answered(struct job *);
+static int	script_answered(struct job *, int);
 static void	logins_reread(struct job *, int32_t);
 static void	logins_read(struct job *, int32_t);
 static int	record_read(struct record *);
@@ -1206,7 +1209,7 @@ system_request(uint32_t type, uint32_t id, const void *data, size_t len)
 	switch (type) {
 	case IMSG_SYS_SNAPSHOT:
 		memcpy(&snap, data, sizeof(snap));
-		system_snapshot(id, snap.facts);
+		system_snapshot(id, snap.facts, NULL, 0);
 		break;
 	case IMSG_SYS_SHOW:
 		memcpy(&show, data, sizeof(show));
@@ -1450,19 +1453,18 @@ system_tell(uint32_t type, uint32_t id, const void *data, size_t len)
 }
 
 /*
- * the running configuration, as conf() writes it, and if facts is set,
- * what configure private reads of the kernel; then how it went
+ * the running configuration, as the commit verified it or read here,
+ * and if facts is set, what configure private reads of the kernel,
+ * then how it went
  */
 static void
-system_snapshot(uint32_t id, int facts)
+system_snapshot(uint32_t id, int facts, char *buf, size_t len)
 {
 	struct nshd_result	 r = { 0 };
 	struct facts_out	 o;
 	struct kfacts		*k;
-	char			*buf;
-	size_t			 len;
 
-	if ((buf = system_running(&len)) == NULL) {
+	if (buf == NULL && (buf = system_running(&len)) == NULL) {
 		printed_log();
 		r.status = -1;
 	} else if (imsg_text(links[CONFIG].iev, IMSG_SYS_TEXT, id, buf,
@@ -3530,7 +3532,11 @@ system_verify(char *want, size_t wantlen, int failed, int boot)
 	t[1] = want;
 	p.len[1] = wantlen;
 	r = parser_call(&p, t, 0, NULL, NULL);
-	free(now);
+	if (r == 0 && !boot) {
+		begun->verified = now;
+		begun->verifiedlen = len;
+	} else
+		free(now);
 	return (r);
 }
 
@@ -3953,6 +3959,7 @@ system_ended(void)
 		system_revoking(0, 0, NULL, 0);
 	confirm_free(&begun->prev);
 	free(begun->before);
+	free(begun->verified);
 	if (begun->rec != NULL)
 		record_free(begun->rec);
 	free(begun->rec);
@@ -3975,7 +3982,11 @@ system_took(uint32_t id)
 		system_finish(id, NSHD_KEPT);
 	else if (begun->unsaved)
 		system_finish(id, NSHD_APPLIED);
-	else {
+	else if (begun->verified == NULL) {
+		printf("%% Unable to save the verified configuration\n");
+		system_saved(0);
+		system_finish(id, NSHD_UNSAVED);
+	} else {
 		j = system_job_new(id, JOB_SAVE);
 		user_name(begun->uid, j->who, sizeof(j->who));
 		strlcpy(j->comment, begun->comment, sizeof(j->comment));
@@ -3996,22 +4007,32 @@ system_took(uint32_t id)
 static void
 system_finish(uint32_t id, int how)
 {
-	struct record	 rec;
-	int		 answer = how;
+	struct nshd_result	 r;
+	struct record		 rec;
+	char			*text = begun->verified;
+	size_t			 len = begun->verifiedlen;
 
+	r.status = how;
 	if (how == NSHD_KEPT || how == NSHD_APPLIED || how == NSHD_UNDONE) {
 		if (record_read(&rec) == -1 ||
 		    (rec.state == RECORD_APPLYING && record_clear() == -1))
-			answer = -1;
+			r.status = -1;
 		record_free(&rec);
 	}
 	if (begun->minutes > 0 && how == NSHD_UNDONE)
 		system_unarm();
 	else if (begun->minutes > 0 && how == NSHD_KEPT)
 		system_kept();
+	begun->verified = NULL;
 	system_ended();
 	system_said(id);
-	system_end(id, answer, NULL);
+	if (text != NULL && links[CONFIG].iev != NULL) {
+		system_tell(IMSG_SYS_VERIFIED, id, &r, sizeof(r));
+		system_snapshot(id, 1, text, len);
+	} else {
+		free(text);
+		system_end(id, r.status, NULL);
+	}
 }
 
 /*
@@ -4664,7 +4685,7 @@ system_job(struct job *j)
 	int		 fds[2];
 
 	fflush(stdout);
-	/* a script's job answers NSHLOGIN's lines, as it leaves them */
+	/* A script answers NSHLOGIN's lines, then any text it verified. */
 	if ((j->kind == JOB_APPLY || j->kind == JOB_UNDO ||
 	    j->kind == JOB_RECOVER) && ((j->answer = mkstemp(path)) == -1 ||
 	    unlink(path) == -1)) {
@@ -4750,7 +4771,10 @@ system_job_child(int fd, struct job *j)
 		break;
 	case JOB_SAVE:
 		/* then system keeps it, as it keeps their heads */
-		r = !saved_write();
+		if (begun != NULL)
+			r = !saved_write(begun->verified, begun->verifiedlen);
+		else
+			r = !saved_write(NULL, 0);
 		break;
 	case JOB_RECOVER:
 		/* a rollback is an undo, to the rollback configuration */
@@ -4771,6 +4795,12 @@ system_job_child(int fd, struct job *j)
 	}
 	if (j->answer != -1 && login_answer(j->answer) == -1)
 		r = -1;
+	/* A lost copy must not undo a script that took. */
+	if (j->kind == JOB_APPLY && begun != NULL && r == 0 &&
+	    (write(j->answer, &begun->verifiedlen, sizeof(size_t)) !=
+	    sizeof(size_t) || write(j->answer, begun->verified,
+	    begun->verifiedlen) != (ssize_t)begun->verifiedlen))
+		printf("%% nshd: cannot return the verified configuration\n");
 	fflush(stdout);
 	_exit(r == -1 ? 2 : r);
 }
@@ -4900,7 +4930,7 @@ system_job_end(struct job *j, int32_t status)
 	if (j->kind == JOB_SAVE && status == 0)
 		rollback_keep(SAVED, j->who, j->comment);
 	if (j->answer != -1 && j->kind != JOB_PARSE &&
-	    logins_answered(j) == -1) {
+	    script_answered(j, status) == -1) {
 		/* NSHLOGIN is read again before anything goes on */
 		logins_reread(j, status);
 		system_job_free(j);
@@ -5154,18 +5184,22 @@ records_read(struct job *j, int32_t status)
 }
 
 /*
- * NSHLOGIN's lines as j, a script's job, left them, which system keeps.
- * -1 if the job ended before it said: it may have changed the file
+ * Keep NSHLOGIN's lines as j left them. A commit that took also
+ * answers the length and text of the configuration it verified.
+ * -1 if the job ended before it said how it left NSHLOGIN
  */
 static int
-logins_answered(struct job *j)
+script_answered(struct job *j, int status)
 {
 	char	*a;
-	size_t	 len;
+	size_t	 len, off, size, max;
 	int32_t	 n;
+	int	 apply = j->kind == JOB_APPLY && begun != NULL;
 
-	if (parser_answer(j->answer, sizeof(n) + LOGIN_LINES *
-	    sizeof(struct login_rec), &a, &len) == -1 || len == 0) {
+	max = sizeof(n) + LOGIN_LINES * sizeof(struct login_rec);
+	if (apply)
+		max += sizeof(size) + NSHD_PART;
+	if (parser_answer(j->answer, max, &a, &len) == -1 || len == 0) {
 		free(a);
 		return (-1);
 	}
@@ -5173,11 +5207,22 @@ logins_answered(struct job *j)
 		n = -2;
 	else
 		memcpy(&n, a, sizeof(n));
-	if ((n > 0 && len != sizeof(n) + n * sizeof(struct login_rec)) ||
+	off = sizeof(n);
+	if (n > 0 && n <= LOGIN_LINES)
+		off += n * sizeof(struct login_rec);
+	if (len < off || (!apply && len != off) ||
 	    login_kept((struct login_rec *)(a + sizeof(n)), n) == -1) {
 		printf("%% nshd: the lines of %s the job left are not lines\n",
 		    NSHLOGIN);
 		login_kept(NULL, -1);
+	} else if (apply && status == 0 && len - off >= sizeof(size)) {
+		memcpy(&size, a + off, sizeof(size));
+		off += sizeof(size);
+		if (size > 0 && size == len - off && size <= NSHD_PART) {
+			begun->verified = memmove(a, a + off, size);
+			begun->verifiedlen = size;
+			a = NULL;
+		}
 	}
 	free(a);
 	logins_lost = 0;

@@ -491,7 +491,10 @@ enum nshd_procmsg {
 	IMSG_FRONT_OP = 62,	/* nshd_sysop; answered as an OP is */
 
 	/* config to system: nshd_sysconsole; output, a socket, SYS_END */
-	IMSG_SYS_CONSOLE = 64
+	IMSG_SYS_CONSOLE = 64,
+
+	/* system to config: BEGIN's result, then the verified snapshot */
+	IMSG_SYS_VERIFIED = 65
 };
 
 struct imsgev {

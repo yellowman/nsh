@@ -290,7 +290,8 @@ system records the commit on disk, and runs the script.
 .It
 The commit took only if what runs is then what was wanted and no edit
 failed.
-If so, system saves the running configuration.
+If so, system saves the configuration it just verified and config
+starts the candidate again from that same text.
 If not, system undoes the script, back to what it read as the commit
 began.
 .El

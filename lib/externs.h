@@ -809,7 +809,7 @@ int edits_admin(struct script *);
 int commit(int, char **, ...);
 int pr_rollback(int, char **, ...);
 int rollback_keep(const char *, const char *, const char *);
-int saved_write(void);
+int saved_write(const char *, size_t);
 int saved_diff(int);
 char *saved_read(size_t *);
 /* how two configurations differ, as the parser says (parserproc.c) */

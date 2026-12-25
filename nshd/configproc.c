@@ -170,6 +170,7 @@ struct request {
 	uint32_t		 id;
 	uint32_t		 session;	/* or 0 if no session made it */
 	int			 kind;
+	struct snapshot		*snap;		/* a snapshot in the answer */
 	int			 n;		/* rollback n, or the log bit */
 	char			*text;		/* its text, as it comes */
 	size_t			 len;
@@ -213,9 +214,8 @@ struct commit {
 	struct plan		*plan;
 };
 
-/* the snapshot sessions wait on, as it comes */
+/* a snapshot for waiting sessions or for a commit that took */
 struct snapshot {
-	uint32_t		 id;
 	char			*text;
 	size_t			 len;
 	struct kfacts		*kf;
@@ -226,7 +226,7 @@ struct snapshot {
 static TAILQ_HEAD(, session)	sessions = TAILQ_HEAD_INITIALIZER(sessions);
 static TAILQ_HEAD(, request)	requests = TAILQ_HEAD_INITIALIZER(requests);
 static uint32_t			request_id;
-static struct snapshot		*snap;
+static int			snapshot_pending;	/* sessions wait */
 static struct kfacts		*kf_now;	/* facts of the last snapshot */
 static struct commit		*commit;	/* the one running, or NULL */
 static int			 revoking;	/* login lines change */
@@ -324,9 +324,10 @@ static void		 shared_kept(uint32_t, const char *);
 static void		 shared_load(void);
 static void		 config_wait(struct session *, int);
 static void		 snapshot_take(void);
+static struct snapshot	*snapshot_new(void);
 static void		 config_snapshot(struct request *, uint32_t,
 			    struct ibuf *);
-static void		 config_snapshot_done(int32_t);
+static void		 config_snapshot_done(struct request *, int32_t);
 static void		 config_snapshot_lost(const char *);
 static void		 config_ran(struct session *, int, int);
 static void		 config_reply(struct session *, struct nshd_context *,
@@ -830,7 +831,7 @@ config_dispatch_system(int fd, short event, void *arg)
 			r->unread = 1;
 			if (imsg_get_ibuf(&imsg, &b) == -1)
 				fatal("%s", __func__);
-			if (snap != NULL && r->id == snap->id) {
+			if (r->snap != NULL) {
 				config_snapshot(r, type, &b);
 				break;
 			}
@@ -880,8 +881,8 @@ config_dispatch_system(int fd, short event, void *arg)
 			if (r == NULL)
 				break;
 			TAILQ_REMOVE(&requests, r, entry);
-			if (snap != NULL && r->id == snap->id)
-				config_snapshot_done(res.status);
+			if (r->snap != NULL)
+				config_snapshot_done(r, res.status);
 			else if (r->kind == REQ_COMMIT) {
 				if (commit != NULL)
 					commit_ended(res.status);
@@ -954,6 +955,17 @@ config_dispatch_system(int fd, short event, void *arg)
 			    r->kind != REQ_COMMIT || commit == NULL)
 				goto bad;
 			commit->begun = 1;
+			break;
+		case IMSG_SYS_VERIFIED:
+			/* the rest of BEGIN's answer is its snapshot */
+			if (imsg_get_data(&imsg, &res, sizeof(res)) == -1 ||
+			    r == NULL || r->kind != REQ_COMMIT ||
+			    commit == NULL || !commit->begun ||
+			    commit->step != COMMIT_BEGIN)
+				goto bad;
+			commit->ran = res.status;
+			commit->step = COMMIT_RAN;
+			r->snap = snapshot_new();
 			break;
 		case IMSG_SYS_TERMINAL:
 		case IMSG_SYS_CONSOLE:
@@ -2569,27 +2581,38 @@ snapshot_take(void)
 	struct nshd_snapshot	 ns = { 1 };
 	struct request		*r;
 
-	if (snap != NULL)
+	if (snapshot_pending)
 		return;
 	if ((r = config_request(0, REQ_ANSWER)) == NULL) {
 		config_snapshot_lost(REQ_REFUSED);
 		return;
 	}
-	if ((snap = calloc(1, sizeof(*snap))) == NULL ||
-	    (snap->kf = calloc(1, sizeof(*snap->kf))) == NULL)
-		fatal("%s", __func__);
-	snap->id = r->id;
-	facts_in_init(&snap->in, kfacts_record, snap->kf);
+	snapshot_pending = 1;
+	r->snap = snapshot_new();
 	if (link_compose(&links[SYSTEM], IMSG_SYS_SNAPSHOT, r->id, &ns,
 	    sizeof(ns)) == -1)
 		fatal("%s", __func__);
+}
+
+/* a commit's snapshot can arrive while sessions wait on another */
+static struct snapshot *
+snapshot_new(void)
+{
+	struct snapshot	*s;
+
+	if ((s = calloc(1, sizeof(*s))) == NULL ||
+	    (s->kf = calloc(1, sizeof(*s->kf))) == NULL)
+		fatal("%s", __func__);
+	facts_in_init(&s->in, kfacts_record, s->kf);
+	return (s);
 }
 
 /* a snapshot's text or facts, kept as they come */
 static void
 config_snapshot(struct request *r, uint32_t type, struct ibuf *b)
 {
-	char	*p;
+	struct snapshot	*snap = r->snap;
+	char		*p;
 
 	if (snap->bad)
 		return;
@@ -2609,15 +2632,18 @@ config_snapshot(struct request *r, uint32_t type, struct ibuf *b)
 	snap->len += ibuf_size(b);
 }
 
-/* the snapshot is in, or not: run what each session waits on it for */
+/* the verified snapshot renews only its commit's candidate */
 static void
-config_snapshot_done(int32_t status)
+config_snapshot_done(struct request *req, int32_t status)
 {
 	struct session	*sp;
-	struct snapshot	*s = snap;
+	struct snapshot	*s = req->snap;
+	const char	*msg = "% nshd: the running configuration "
+	    "could not be read\n";
 	int		 r, mode;
 
-	snap = NULL;
+	if (req->kind != REQ_COMMIT)
+		snapshot_pending = 0;
 	facts_in_free(&s->in);
 	if (status != 0 || s->bad || s->kf->failed ||
 	    session_running(s->text, s->len) == -1) {
@@ -2625,8 +2651,10 @@ config_snapshot_done(int32_t status)
 		kfacts_free(s->kf);
 		free(s->text);
 		free(s);
-		config_snapshot_lost("% nshd: the running configuration "
-		    "could not be read\n");
+		if (req->kind == REQ_COMMIT)
+			commit_end(-1, msg);
+		else
+			config_snapshot_lost(msg);
 		return;
 	}
 	kfacts_set(s->kf);
@@ -2634,6 +2662,10 @@ config_snapshot_done(int32_t status)
 	kf_now = s->kf;
 	free(s->text);
 	free(s);
+	if (req->kind == REQ_COMMIT) {
+		commit_snapshot();
+		return;
+	}
 	TAILQ_FOREACH(sp, &sessions, entry) {
 		switch (sp->waits) {
 		case WAIT_CONFIGURE:
@@ -2806,8 +2838,8 @@ commit_ended(int32_t status)
 	case COMMIT_BEGIN:
 		/*
 		 * One not begun was refused, or only tested, and system said
-		 * the verdict; one begun has its candidate start from the
-		 * snapshot
+		 * the verdict. A commit that took sent its own snapshot
+		 * with VERIFIED. After an undo, read what runs again
 		 */
 		if (!commit->begun)
 			commit_end(status == 0 ? 0 : -1, NULL);
