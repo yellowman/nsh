@@ -1,0 +1,7 @@
+OpenBSD
+
+NSH router
+  show running-config     inspect the active configuration
+  configure private       edit a candidate
+  commit                  apply and save
+  ! /bin/ksh              start a maintenance shell

@@ -1,0 +1,7 @@
+# Leave network service configuration to nsh.
+sshd_flags=NO
+smtpd_flags=NO
+ntpd_flags=NO
+sndiod_flags=NO
+spamlogd_flags=NO
+pflogd_flags=NO

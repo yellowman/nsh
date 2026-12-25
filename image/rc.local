@@ -1,0 +1,45 @@
+# First boot only. The stock package startup sequence runs nshd -b thereafter.
+[ -f /etc/nsh.firstboot ] || exit 0
+PATH=/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin
+export PATH
+umask 077
+saved=/var/db/nsh/nshrc
+
+failed() {
+	echo "NSH setup failed. Check /var/log/daemon and /var/log/messages."
+	echo "The first-boot marker has been retained."
+	exit 1
+}
+
+# A power loss after passwd must not reopen enrollment.
+while grep -q '^root:[*]:' /etc/master.passwd; do
+	echo
+	echo 'NSH first boot. Set the local root password.'
+	passwd root </dev/console >/dev/console 2>&1 || sleep 2
+done
+grep -q '^root:[$]' /etc/master.passwd || failed
+
+if [ ! -e "$saved" ]; then
+	# Capture this machine's interfaces, including their real names.
+	install -m 600 /etc/pf.conf /var/run/pf.conf.0 || failed
+	nshd || failed
+	# The socket exists before the parent accepts requests. Wait for
+	# a complete reply from the running system before the first save.
+	i=0
+	until echo 'show running-config' | nsh |
+	    awk '/^hostname / { host = 1 } END { exit !host }'; do
+		[ "$i" -lt 60 ] || failed
+		sleep 1
+		i=$((i + 1))
+	done
+	echo commit | nsh || failed
+fi
+[ -s "$saved" ] || failed
+rcctl enable nshd || failed
+if [ ! -S /var/run/nshd.sock ]; then
+	rcctl start nshd || failed
+fi
+sync
+rm /etc/nsh.firstboot || failed
+
+echo 'NSH ready. Log in as root at the console.'

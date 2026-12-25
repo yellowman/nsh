@@ -1,0 +1,15 @@
+#!/bin/ksh
+set -e
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+umask 077
+# Run inside the virgin root tree, before any boot.
+sed -i 's/^root::/root:*:/' /etc/master.passwd
+grep -q '^root:[*]:' /etc/master.passwd
+pwd_mkdb -p /etc/master.passwd
+groupadd nshadmin
+for u in _nshshow _nshfront _nshconf _nshjournal _nshparse _nshcheck; do
+	useradd -L daemon -d /var/empty -s /sbin/nologin "$u"
+done
+echo /usr/local/bin/nsh >>/etc/shells
+sha256 -h /var/db/kernel.SHA256 /bsd

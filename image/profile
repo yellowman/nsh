@@ -1,0 +1,8 @@
+# Interactive logins enter nsh. Single-user boot still runs the base shell.
+case "$-" in
+*i*)	if [ -S /var/run/nshd.sock ]; then
+		exec /usr/local/bin/nsh
+	fi
+	echo "nshd socket missing. Maintenance shell."
+	;;
+esac
