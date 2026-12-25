@@ -180,7 +180,7 @@ session_diff(struct cand *s)
 		printf("%% session_diff: %s\n", strerror(errno));
 		goto done;
 	}
-	if ((old = running_tree()) != NULL && (new = cand_tree(s)) != NULL)
+	if ((old = running_tree(NULL)) != NULL && (new = cand_tree(s)) != NULL)
 		n = conftree_compare(f, old, new);
 	conftree_free(old);
 	if (fclose(f) == EOF) {
@@ -233,7 +233,7 @@ session_plan(struct cand *s, int checking, int confirmed,
 		printf("%% session_plan: %s\n", strerror(errno));
 		goto done;
 	}
-	if ((p->was = running_tree()) == NULL)
+	if ((p->was = running_tree(NULL)) == NULL)
 		goto done;
 	if (!checking && (n = cand_conflicts(s, p->was, 1)) != 0) {
 		if (n > 0)
@@ -305,7 +305,8 @@ session_boot_plan(char *text, size_t len, char *now, size_t nowlen,
 	if ((p->want = conftree_mem(text, len, "the saved configuration",
 	    conf_mode, conf_ordered)) == NULL ||
 	    (p->was = conftree_mem(now, nowlen, "the running configuration",
-	    conf_mode, conf_ordered)) == NULL) {
+	    conf_mode, conf_ordered)) == NULL ||
+	    commit_crontab(p->was, p->want) == -1) {
 		plan_free(p);
 		return -1;
 	}

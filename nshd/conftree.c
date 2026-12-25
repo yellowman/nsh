@@ -195,6 +195,10 @@ conftree_fread(FILE *f, char *path, int (*mode)(char *),
 			    was_bridge(line + 7) && snprintf(head, sizeof(head),
 			    "interface %s", line + 7) < (int)sizeof(head))
 				s = head;
+			if (strcmp(s, "scheduler rules") == 0)
+				s = "crontab rules";
+			else if (strcmp(s, "scheduler install") == 0)
+				s = "crontab install";
 			if ((top = cnode_add(root, s, ordered(s))) == NULL)
 				goto fail;
 			topmode = mode(s);

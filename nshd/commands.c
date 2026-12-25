@@ -3235,15 +3235,20 @@ running_set(struct cnode *t)
 	snapshot = t;
 }
 
+/* Start from the running configuration, or a file loaded over it. */
 struct cnode *
-running_tree(void)
+running_tree(struct cnode *base)
 {
 	struct cnode *t = NULL;
 
 	if (snapshot == NULL)
 		printf("%% running_tree: no snapshot of the running "
 		    "configuration\n");
-	else if ((t = conftree_copy(snapshot)) == NULL)
+	else if ((t = conftree_copy(base != NULL ? base : snapshot)) == NULL)
 		printf("%% running_tree: %s\n", strerror(errno));
+	else if (base != NULL && commit_crontab(snapshot, t) == -1) {
+		conftree_free(t);
+		return NULL;
+	}
 	return t;
 }

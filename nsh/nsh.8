@@ -4870,10 +4870,19 @@ See the
 .Xr crontab 5
 man page for information about configuration file syntax.
 .Pp
+The running configuration includes root's installed crontab, even
+if it was installed outside
+.Nm .
+A configuration file without a crontab leaves the installed jobs
+alone, both at boot and when loaded with
+.Nm Fl c .
+.Pp
 .Cm crontab edit
-edits the candidate's crontab, and adds
+edits the candidate's crontab and adds
 .Cm crontab install
 to the candidate.
+To remove the installed crontab, delete all the lines in the editor
+and commit the change.
 .Cm commit
 writes the crontab to
 .Pa /var/run/crontab.0
@@ -4882,7 +4891,7 @@ and installs it with
 Changing root's crontab needs the admin permission.
 In configure,
 .Cm crontab install
-only checks that the candidate has a crontab;
+only checks that the candidate has a crontab.
 .Cm commit
 installs it.
 .Pp

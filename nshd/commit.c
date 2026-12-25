@@ -254,12 +254,39 @@ commit_back(struct cnode *back, struct cnode *was)
 }
 
 /*
+ * A file with no crontab leaves root's jobs alone. Inherit them when
+ * loading the file, not when undoing a commit: a snapshot without a
+ * crontab means there really was none.
+ */
+int
+commit_crontab(struct cnode *now, struct cnode *want)
+{
+	char *rules = "crontab rules", *l;
+	size_t i;
+
+	if (conftree_has(want, rules) || !conftree_has(now, rules))
+		return 0;
+	for (i = 0; (l = conftree_line(now, rules, NULL, i)) != NULL; i++)
+		if (conftree_edit(want, CE_SEQ, rules, l, 0) == -1)
+			goto fail;
+	if ((i == 0 && conftree_edit(want, CE_BLOCK, NULL, rules, 0) == -1) ||
+	    conftree_edit(want, CE_ADD, NULL, "crontab install", 0) == -1)
+		goto fail;
+	return 0;
+fail:
+	printf("%% commit_crontab: %s\n", strerror(errno));
+	return -1;
+}
+
+/*
  * Does the running configuration, now, read as the saved one, want, as
  * nshd's boot makes it? 0 if so, else -1 after printing what differs
  */
 int
 commit_booted(struct cnode *now, struct cnode *want)
 {
+	if (commit_crontab(now, want) == -1)
+		return -1;
 	if (differ(NULL, now, want) == 0)
 		return 0;
 	printf("%% The running configuration differs from the saved "

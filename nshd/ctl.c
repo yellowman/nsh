@@ -1546,6 +1546,7 @@ ctl_rules_clear(char *name, int rtableid, int keep)
 {
 	struct daemons *d;
 	char path[PATH_MAX];
+	char *remove[] = { CRONTAB, "-u", "root", "-r", NULL };
 	int fd;
 
 	for (d = ctl_daemons; d->name != NULL; d++)
@@ -1559,6 +1560,8 @@ ctl_rules_clear(char *name, int rtableid, int keep)
 			printf("%% unlink %s: %s\n", path, strerror(errno));
 			return -1;
 		}
+		if (d->table == ctl_crontab && rtableid == 0)
+			return ctl_exec(CRONTAB, remove, CTL_EXIT0, 0);
 		return 0;
 	}
 	if ((fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, d->mode)) == -1) {

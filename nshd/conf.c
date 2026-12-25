@@ -416,14 +416,48 @@ conf_top_routes6(FILE *output)
 static int
 conf_crontab(FILE *output)
 {
-	off_t offset;
+	const char *path = "/var/cron/tabs/root";
+	FILE *f;
+	char *line = NULL;
+	size_t size = 0;
+	ssize_t len;
+	int header = 3, error = 0;
 
-	offset = ftello(output);
-	if (conf_ctl(output, "", "crontab", 0) == -1)
-		return -1;
-	if (offset != ftello(output)) /* we have custom crontab rules */
-		fprintf(output, "crontab install\n");
-	return 0;
+	/* The installed table, even if empty. Only ENOENT means none. */
+	if ((f = fopen(path, "r")) == NULL) {
+		if (errno == ENOENT)
+			return 0;
+		error = errno;
+		goto fail;
+	}
+	fprintf(output, "crontab rules\n");
+	while ((len = getline(&line, &size, f)) != -1) {
+		/* As in crontab -l, skip up to three initial comments. */
+		if (header > 0 && line[0] == '#') {
+			header--;
+			continue;
+		}
+		header = 0;
+		if (memchr(line, '\0', len) != NULL) {
+			error = EFTYPE;
+			break;
+		}
+		fprintf(output, " %s", line);
+		if (line[len - 1] != '\n')
+			fputc('\n', output);
+	}
+	if (error == 0 && !feof(f))
+		error = errno;
+	free(line);
+	if (fclose(f) == EOF && error == 0)
+		error = errno;
+	if (error == 0) {
+		fprintf(output, "!\ncrontab install\n");
+		return 0;
+	}
+fail:
+	printf("%% conf_crontab: %s: %s\n", path, strerror(error));
+	return -1;
 }
 
 int

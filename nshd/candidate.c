@@ -110,7 +110,7 @@ cand_begin(struct cand *cand)
 	if (cand->on)
 		return 0;
 	if (cand->cur->journal == NULL) {
-		if ((cand->cur->tree = running_tree()) == NULL)
+		if ((cand->cur->tree = running_tree(NULL)) == NULL)
 			return -1;
 		if ((cand->cur->journal = cjournal_new()) == NULL) {
 			printf("%% cand_begin: %s\n", strerror(errno));
@@ -181,7 +181,7 @@ cand_shared_renew(struct cand_state *sh)
 	struct cnode *t;
 	struct cjournal *j;
 
-	if ((t = running_tree()) == NULL)
+	if ((t = running_tree(NULL)) == NULL)
 		return -1;
 	if ((j = cjournal_new()) == NULL) {
 		printf("%% cand_shared_renew: %s\n", strerror(errno));
@@ -868,11 +868,7 @@ cand_tree(struct cand *cand)
 {
 	struct cnode *t;
 
-	if (cand->cur->base == NULL)
-		t = running_tree();
-	else if ((t = conftree_copy(cand->cur->base)) == NULL)
-		printf("%% cand_tree: %s\n", strerror(errno));
-	if (t == NULL)
+	if ((t = running_tree(cand->cur->base)) == NULL)
 		return NULL;
 	if (cjournal_replay(cand->cur->journal, t) == -1) {
 		printf("%% cand_tree: %s\n", strerror(errno));
@@ -920,11 +916,7 @@ cand_restart(struct cand *cand, struct cnode *base, int n)
 		conftree_free(base);
 		return -1;
 	}
-	if (base == NULL)
-		t = running_tree();
-	else if ((t = conftree_copy(base)) == NULL)
-		printf("%% cand_rollback: %s\n", strerror(errno));
-	if (t == NULL) {
+	if ((t = running_tree(base)) == NULL) {
 		conftree_free(base);
 		return -1;
 	}
