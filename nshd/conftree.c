@@ -55,6 +55,7 @@
 #include <string.h>
 
 #include "conftree.h"
+#include "kernel.h"
 
 struct cnode {
 	char *text;		/* the line without its indentation */
@@ -161,13 +162,49 @@ conftree_mem(char *text, size_t len, char *path, int (*mode)(char *),
 	return t;
 }
 
+/*
+ * Older files put all the groups on one line, including the groups
+ * supplied by the kernel. Keep one statement per configured membership.
+ */
+static int
+read_groups(struct cnode *top, char *line)
+{
+	char *name, *g, *s;
+	int no = strncmp(line, "no ", 3) == 0;
+
+	if (strncmp(top->text, "interface ", 10) == 0)
+		name = top->text + 10;
+	else if (strncmp(top->text, "bridge ", 7) == 0)
+		name = top->text + 7;
+	else
+		return 0;
+	line = skipno(line);
+	if (strncmp(line, "group ", 6) != 0)
+		return 0;
+	line += 6;
+	if (blank(line))
+		return 0;
+	while ((g = strsep(&line, " \t")) != NULL) {
+		if (*g == '\0' || (!no && ifgroup_implicit(name, g)))
+			continue;
+		if (asprintf(&s, "%sgroup %s", no ? "no " : "", g) == -1)
+			return -1;
+		if (find_kid(top, s) == NULL && cnode_add(top, s, 0) == NULL) {
+			free(s);
+			return -1;
+		}
+		free(s);
+	}
+	return 1;
+}
+
 /* conftree_read() of f, named path in its messages */
 struct cnode *
 conftree_fread(FILE *f, char *path, int (*mode)(char *),
     int (*ordered)(char *))
 {
 	struct cnode *root, *top = NULL, *stmt = NULL;
-	int topmode = CT_LEAF;
+	int topmode = CT_LEAF, r;
 	char *line = NULL, *s, head[64];
 	size_t linesize = 0;
 	ssize_t linelen;
@@ -216,6 +253,10 @@ conftree_fread(FILE *f, char *path, int (*mode)(char *),
 		if (topmode == CT_LINES) {
 			/* in a set, a blank line does nothing */
 			if (!top->ordered && blank(line))
+				continue;
+			if ((r = read_groups(top, line + 1)) == -1)
+				goto fail;
+			if (r == 1)
 				continue;
 			if (cnode_add(top, line + 1, 0) == NULL)
 				goto fail;

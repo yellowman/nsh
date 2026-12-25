@@ -1921,6 +1921,15 @@ firewall pf configuration.
 This is useful for grouping similar interfaces together and, can reduce the
 size of your firewall rule set.
 An interface can be a member of multiple groups.
+The saved configuration lists each group separately.
+It omits
+.Sy all ,
+.Sy egress
+and groups the kernel adds when it creates an interface.
+Removing a default group is saved explicitly, for example
+.Ic no group vlan
+on
+.Sy vlan0 .
 .Bd -literal -offset indent
 nsh(interface-em0)# group WAN
 .Ed
@@ -3732,6 +3741,7 @@ nsh(bridge-bridge100)# ?
 % Bridge configuration commands are:
 
   description      Bridge description
+  group            Interface group
   member           Bridge member(s)
   span             Bridge spanning port(s)
   blocknonip       Block non-IP traffic forwarding on member(s)

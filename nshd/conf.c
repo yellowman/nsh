@@ -53,6 +53,7 @@
 #include "ctl.h"
 #include "sysctl.h"
 #include "kfacts.h"
+#include "kernel.h"
 
 #define IPSIZ  256	/*
 			 * max theoretical size of ipv4 or ipv6
@@ -1647,9 +1648,9 @@ conf_routes(FILE *output, char *delim, int af, int flags, int tableid)
 void
 conf_intgroup(FILE *output, int ifs, char *ifname)
 {
-	/* ripped straight from ifconfig.c */
-	int cnt;
-	u_int len;
+	const char *group;
+	int n;
+	u_int i, len;
 	struct ifgroupreq	ifgr;
 	struct ifg_req		*ifg;
 
@@ -1679,17 +1680,19 @@ conf_intgroup(FILE *output, int ifs, char *ifname)
 	}
 
 	ifg = ifgr.ifgr_groups;
-	for (cnt = 0; ifg && len >= sizeof(struct ifg_req); ifg++) {
-		len -= sizeof(struct ifg_req);
-		if (strcmp(ifg->ifgrq_group, "all")) {
-			if (cnt == 0)
-				fprintf(output, " group");
-			cnt++;
-			fprintf(output, " %s", ifg->ifgrq_group);
-		}
+	len = ifgr.ifgr_len / sizeof(*ifg);
+	for (i = 0; i < len; i++)
+		if (ifg[i].ifgrq_group[0] != '\0' &&
+		    !ifgroup_implicit(ifname, ifg[i].ifgrq_group))
+			fprintf(output, " group %s\n", ifg[i].ifgrq_group);
+	/* Unlike all and egress, membership in a clone's groups can change. */
+	for (n = 0; (group = ifgroup_default(ifname, n)) != NULL; n++) {
+		for (i = 0; i < len; i++)
+			if (strcmp(ifg[i].ifgrq_group, group) == 0)
+				break;
+		if (i == len)
+			fprintf(output, " no group %s\n", group);
 	}
-	if (cnt)
-		fprintf(output, "\n");
 	free(ifgr.ifgr_groups);
 }
 

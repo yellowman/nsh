@@ -1147,6 +1147,39 @@ cand_forget(struct cand *cand)
 	cand->cur->nwas = 0;
 }
 
+/*
+ * if_clone_create() adds the cloner's name. pfsync also joins carp.
+ * Use the cloner table here: the parser cannot ask the kernel and the
+ * interface may not exist yet.
+ */
+const char *
+ifgroup_default(char *name, int n)
+{
+	const struct kcloner *kc;
+
+	if ((kc = cand_cloner(name)) == NULL)
+		return NULL;
+	if (n == 0)
+		return kc->name;
+	if (n == 1 && strcmp(kc->name, "pfsync") == 0)
+		return "carp";
+	return NULL;
+}
+
+int
+ifgroup_implicit(char *name, const char *group)
+{
+	const char *g;
+	int i;
+
+	if (strcmp(group, IFG_ALL) == 0 || strcmp(group, IFG_EGRESS) == 0)
+		return 1;
+	for (i = 0; (g = ifgroup_default(name, i)) != NULL; i++)
+		if (strcmp(group, g) == 0)
+			return 1;
+	return 0;
+}
+
 /* The kernel's cloner for an interface called name, or NULL */
 static const struct kcloner *
 cand_cloner(char *name)

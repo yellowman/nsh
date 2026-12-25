@@ -25,7 +25,7 @@
 #define S_FLAG		2	/* the line, or none: "debug" */
 #define S_NOFLAG	3	/* "no" and the line, or none: "no arp" */
 #define S_STATE		4	/* the line, "no" and the line, or none */
-#define S_LIST		5	/* one line listing values: "group a b" */
+#define S_LIST		5	/* one line listing values: "trunkport em0 em1" */
 #define S_ENTRY		6	/* a line for each key: "inet 192.0.2.1/24" */
 #define S_BLOCK		7	/* a top-level block: "interface em0" */
 

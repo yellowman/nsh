@@ -102,7 +102,7 @@ static const struct setting if_settings[] = {
 	{ "patch",		S_VALUE },
 	{ "rdomain",		S_VALUE },
 	{ "rtlabel",		S_VALUE },
-	{ "group",		S_LIST },
+	{ "group",		S_STATE,	2 },
 	{ "carpdev",		S_VALUE },
 	{ "carppass",		S_VALUE },
 	{ "advbase",		S_VALUE },
@@ -181,6 +181,7 @@ static const struct setting if_settings[] = {
 
 static const struct setting bridge_settings[] = {
 	{ "description",	S_VALUE },
+	{ "group",		S_STATE,	2 },
 	{ "vnetid",		S_STATE },	/* veb's, or "no vnetid" */
 	{ "txprio",		S_VALUE },
 	{ "rxprio",		S_VALUE },

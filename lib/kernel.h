@@ -42,3 +42,7 @@ extern const int kern_bstp_port_priority_step, kern_bstp_protover;
 extern const int kern_bstp_ht_protover, kern_bstp_min_hold_count;
 extern const int kern_bstp_max_hold_count;
 extern const struct kcloner kcloners[];
+
+/* Groups added when an interface is created (candidate.c). */
+const char *ifgroup_default(char *, int);
+int ifgroup_implicit(char *, const char *);

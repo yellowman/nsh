@@ -1054,6 +1054,12 @@ static const struct argkey link_keys[] = {
 static const struct argkey ttl_keys[] = { { "copy", -1 }, { NULL } };
 
 /* the arguments that several rows have */
+static const struct arg group_args[] = {
+	{ "group-name",	ARG_WORD, 1, IFNAMSIZ - 1, ARG_NO, NULL,
+	    GROUP_NAMES },
+	{ NULL }
+};
+
 static const struct arg brport_args[] = {
 	{ "interface",	ARG_WORD, 1, IFNAMSIZ - 1, ARG_NO, NULL,
 	    BRPORTS },
@@ -1150,11 +1156,7 @@ struct intlist Intlist[] = {
 	  .apply = intdesc_apply, .args = description_args },
 	{ "group", "Interface group", CMPL0
 	  .nocmd = 1, .cand = CAND_EDIT,
-	  .apply = intgroup_apply,
-	  .args = ARGS{
-		{ "group-name",	ARG_WORD, 1, IFNAMSIZ - 1, ARG_NO, NULL,
-		    GROUP_NAMES },
-		{ NULL } } },
+	  .apply = intgroup_apply, .args = group_args },
 	{ "rdomain", "Interface routing domain", CMPL0
 	  .nocmd = 1, .cand = CAND_EDIT,
 	  .apply = intrdomain_apply,
@@ -1695,6 +1697,9 @@ struct intlist Bridgelist[] = {
 	{ "description", "Bridge description", CMPL0
 	  .nocmd = 1, .cand = CAND_EDIT,
 	  .apply = intdesc_apply, .args = description_args },
+	{ "group", "Interface group", CMPL0
+	  .nocmd = 1, .cand = CAND_EDIT,
+	  .apply = intgroup_apply, .args = group_args },
 	{ "member", "Bridge member(s)", CMPL(i)
 	  .nocmd = 1, .cand = CAND_EDIT,
 	  .apply = brport_apply, .args = brport_args },

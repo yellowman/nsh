@@ -58,6 +58,7 @@
 #include "args.h"
 #include "showfacts.h"
 #include "kfacts.h"
+#include "kernel.h"
 #include "session.h"
 const char *get_linkstate(int, int);
 char *get_hwdaddr(char *ifname);
@@ -2318,16 +2319,15 @@ intgroup_apply(const struct argcmd *c, int set,
     const struct facts_value *v, char *ifname, int ifs, struct cand *cand,
     int rtable)
 {
-	int i, n, r = 0;
+	int i, n, state, r = 0;
 	struct ifgroupreq ifgr;
-	char group[GROUP_NAMES][IFNAMSIZ], groups[GROUP_NAMES * IFNAMSIZ] = "";
+	char group[GROUP_NAMES][IFNAMSIZ];
 
 	for (n = 0; n < GROUP_NAMES && v[n].type != FACT_NONE; n++)
 		args_string(&v[n], group[n], sizeof(group[n]));
 	for (i = 0; i < n; i++) {
-		/* the kernel keeps every interface in all, and egress */
-		if (set && (strcmp(group[i], "all") == 0 ||
-		    strcmp(group[i], "egress") == 0)) {
+		if (strcmp(group[i], IFG_ALL) == 0 ||
+		    strcmp(group[i], IFG_EGRESS) == 0) {
 			printf("%% The kernel keeps group %s\n", group[i]);
 			return -1;
 		}
@@ -2339,12 +2339,14 @@ intgroup_apply(const struct argcmd *c, int set,
 
 	if (cand != NULL) {
 		for (i = 0; i < n; i++) {
-			if (i > 0)
-				strlcat(groups, " ", sizeof(groups));
-			strlcat(groups, group[i], sizeof(groups));
+			state = set ? ST_ON : ST_OFF;
+			if (set == ifgroup_implicit(ifname, group[i]))
+				state = ST_DEFAULT;
+			if (cand_setting(cand, state, "group %s",
+			    group[i]) == -1)
+				return -1;
 		}
-		return cand_setting(cand, set ? ST_ON : ST_OFF,
-		    "group %s", groups);
+		return 0;
 	}
 
 	for (i = 0; i < n; i++) {
