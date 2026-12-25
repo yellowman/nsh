@@ -134,7 +134,7 @@ int prefixlen(int, struct sockaddr_in6 *);
 extern int rtm_addrs;
 extern u_long rtm_inits;
 #define FLUSH 0
-struct rtdump *getrtdump(int, int, int);
+int getrtdump(int, int, int, struct rtdump **);
 void freertdump(struct rtdump *);
 int monitor(int, char **, ...);
 int rtmsg(int, int, int, int, int, struct cand *);

@@ -670,8 +670,9 @@ conf_ndp(FILE *output, char *delim, int tableid)
 	struct rt_msghdr *rtm;
 	struct rtdump *rtdump;
 
-	if ((rtdump = getrtdump(AF_INET6, RTF_LLINFO, tableid)) == NULL)
-	    return;
+	if (getrtdump(AF_INET6, RTF_LLINFO, tableid, &rtdump) == -1 ||
+	    rtdump == NULL)
+		return;
 
 	for (next = rtdump->buf; next < rtdump->lim; next += rtm->rtm_msglen) {
 		rtm = (struct rt_msghdr *)next;

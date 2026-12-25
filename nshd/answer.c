@@ -215,10 +215,11 @@ facts_more(struct collection *c, struct facts_out *o, int budget)
 					break;
 				}
 			} else if (a->type == ANS_ROUTE)
-				c->rt = getrtdump(a->af, 0, a->table);
+				r = getrtdump(a->af, 0, a->table, &c->rt);
 			else
-				c->rt = getrtdump(a->type == ANS_ARP ?
-				    AF_INET : AF_INET6, RTF_LLINFO, a->table);
+				r = getrtdump(a->type == ANS_ARP ?
+				    AF_INET : AF_INET6, RTF_LLINFO, a->table,
+				    &c->rt);
 			if (c->rt == NULL)
 				break;
 			c->cur = c->rt->buf;

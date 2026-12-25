@@ -1585,8 +1585,7 @@ conf_routes(FILE *output, char *delim, int af, int flags, int tableid)
 		printf("%% conf_routes: tableid %d out of range\n", tableid);
 		return 1;
 	}
-	rtdump = getrtdump(0, flags, tableid);
-	if (rtdump == NULL)
+	if (getrtdump(0, flags, tableid, &rtdump) == -1 || rtdump == NULL)
 		return 1;
 
 	/* walk through routing table */

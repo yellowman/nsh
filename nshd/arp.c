@@ -383,8 +383,8 @@ arpsearch(FILE *output, char *delim, in_addr_t addr, int tableid,
 	struct rtdump *rtdump;
 	int found_entry = 0;
 
-	rtdump = getrtdump(AF_INET, RTF_LLINFO, tableid);
-	if (rtdump == NULL)
+	if (getrtdump(AF_INET, RTF_LLINFO, tableid, &rtdump) == -1 ||
+	    rtdump == NULL)
 		return 0;
 	for (next = rtdump->buf; next < rtdump->lim; next += rtm->rtm_msglen)
 	{

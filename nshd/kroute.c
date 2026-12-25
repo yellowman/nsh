@@ -71,9 +71,12 @@ u_long	rtm_inits;
 
 
 /*
- * caller must freertdump() if rtdump not NULL
+ * Return 0 on success, -1 on error.  An empty table leaves *dump NULL.
+ * A nonzero rtable may be configured before it exists in the kernel.
+ * The caller frees a non-NULL dump with freertdump().
  */
-struct rtdump *getrtdump(int af, int flags, int tableid)
+int
+getrtdump(int af, int flags, int tableid, struct rtdump **dump)
 {
 	size_t needed;
 	int mib[7];
@@ -87,45 +90,48 @@ struct rtdump *getrtdump(int af, int flags, int tableid)
 	mib[5] = flags;
 	mib[6] = tableid;
 
+	*dump = NULL;
 	if ((rtdump = malloc(sizeof(struct rtdump))) == NULL) {
 		printf("%% getrtdump: rtdump malloc: %s\n", strerror(errno));
-		return NULL;
+		return -1;
 	}
 	rtdump->buf = NULL;
 
 	while (1) {
 		char *p;
 		if (sysctl(mib, 7, NULL, &needed, NULL, 0) < 0) {
-			if (errno != ENOENT)
-				printf("%% getrtdump: unable to get estimate: %s\n",
-				    strerror(errno));
-			return NULL;
+			if (errno == ENOENT && tableid > 0 &&
+			    rtdump->buf == NULL)
+				break;
+			printf("%% getrtdump: rtable %d: estimate: %s\n",
+			    tableid, strerror(errno));
+			goto fail;
 		}
 		if (needed == 0)
 			break;
 		if ((p = realloc(rtdump->buf, needed)) == NULL) {
 			printf("%% getrtdump: realloc: %s\n", strerror(errno));
-			freertdump(rtdump);
-			return NULL;
+			goto fail;
 		}
 		rtdump->buf = p;
 		if (sysctl(mib, 7, rtdump->buf, &needed, NULL, 0) < 0) {
 			if (errno == ENOMEM)
 				continue;
-			printf("%% getrtdump: sysctl routing table: %s\n",
-			    strerror(errno));
-			freertdump(rtdump);
-			return NULL;
+			printf("%% getrtdump: rtable %d: sysctl: %s\n",
+			    tableid, strerror(errno));
+			goto fail;
 		}
+		if (needed == 0)
+			break;
 		rtdump->lim = rtdump->buf + needed;
-		break;
+		*dump = rtdump;
+		return 0;
 	}
-	if (rtdump->buf == NULL) {
-		free(rtdump);
-		return NULL;
-	}
-
-	return rtdump;
+	freertdump(rtdump);
+	return 0;
+fail:
+	freertdump(rtdump);
+	return -1;
 }
 
 void
@@ -156,8 +162,7 @@ flushroutes(int af, int af2, int flush_verbose, int table)
 	}
 
 	shutdown(s, 0); /* Don't want to read back our messages */
-	rtdump = getrtdump(af, 0, table);
-	if (rtdump == NULL) {
+	if (getrtdump(af, 0, table, &rtdump) == -1 || rtdump == NULL) {
 		close(s);
 		return;
 	}
