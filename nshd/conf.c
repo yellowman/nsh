@@ -77,7 +77,7 @@ void conf_tunnel(FILE *, int, char *);
 void conf_ifmetrics(FILE *, int, struct if_data, char *);
 void conf_pflow(FILE *, int, char *);
 void conf_pwe3(FILE *, int, char *);
-void conf_ctl(FILE *, char *, char *, int);
+int conf_ctl(FILE *, char *, char *, int);
 void conf_intrtlabel(FILE *, int, char *);
 void conf_intgroup(FILE *, int, char *);
 void conf_keepalive(FILE *, int, char *);
@@ -258,6 +258,7 @@ int
 conf(FILE *output)
 {
 	size_t i;
+	int ret = 0;
 
 	/* note vmd's taps, which interfaces and bridges skip */
 	if (kf_hold() == -1)
@@ -274,13 +275,15 @@ conf(FILE *output)
 			conf_interfaces(output, confrows[i].name, 0);
 			break;
 		case CONF_CTL:
-			conf_ctl(output, "", confrows[i].name, 0);
+			ret = conf_ctl(output, "", confrows[i].name, 0);
 			break;
 		}
+		if (ret == -1)
+			break;
 	}
 	kf_unhold();
 
-	return 0;
+	return ret;
 }
 
 /* The first word of the lines a CONF_FUNC row prints */
@@ -518,7 +521,7 @@ get_argnames(int flag_x, char *name, int *defenable, char **fenablenm,
 	}
 }
 
-void
+int
 conf_ctl(FILE *output, char *delim, char *name, int rtableid)
 {
 	FILE *conf;
@@ -533,7 +536,7 @@ conf_ctl(FILE *output, char *delim, char *name, int rtableid)
 	if (x == NULL || Ambiguous(x)) {
 		printf("%% conf_ctl: %s: genget internal failure\n",
 		    name);
-		return;
+		return -1;
 	}
 
 	/* print rules if they exist (only when tmpfile base is defined) */
@@ -548,10 +551,19 @@ conf_ctl(FILE *output, char *delim, char *name, int rtableid)
 					break;
 				fprintf(output, "%s %s", delim, tmp_str);
 			}
-			fclose(conf);
+			if (ferror(conf)) {
+				printf("%% conf_ctl: %s: %s\n", tmpfile,
+				    strerror(errno));
+				fclose(conf);
+				return -1;
+			}
+			if (fclose(conf) == EOF)
+				goto fail;
 			fprintf(output, "%s!\n", delim);
 			pntdrules = 1;
-		} else if (errno != ENOENT || (errno == ENOENT && verbose))
+		} else if (errno != ENOENT)
+			goto fail;
+		else if (verbose)
 			printf("%% conf_ctl: %s: %s\n", tmpfile, strerror(errno));
 	}
 
@@ -566,7 +578,7 @@ conf_ctl(FILE *output, char *delim, char *name, int rtableid)
 	    < 0) {
 		printf("%% database ctl select failure (%s, %d)\n", x->name,
 		    rtableid);
-		return;
+		return -1;
 	}
 	switch(dbflag) {
 	case DB_X_ENABLE:
@@ -609,6 +621,11 @@ conf_ctl(FILE *output, char *delim, char *name, int rtableid)
 	}
 	if (pntdflag)
 		fprintf(output, "%s!\n", delim);
+	return 0;
+
+fail:
+	printf("%% conf_ctl: %s: %s\n", tmpfile, strerror(errno));
+	return -1;
 }
 
 int
