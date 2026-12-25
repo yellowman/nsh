@@ -1459,26 +1459,15 @@ system_snapshot(uint32_t id, int facts)
 	struct nshd_result	 r = { 0 };
 	struct facts_out	 o;
 	struct kfacts		*k;
-	FILE			*f;
-	char			*buf = NULL;
-	size_t			 len = 0;
+	char			*buf;
+	size_t			 len;
 
-	if ((f = open_memstream(&buf, &len)) == NULL) {
-		log_warn("%s: open_memstream", __func__);
+	if ((buf = system_running(&len)) == NULL) {
+		printed_log();
 		r.status = -1;
-	} else {
-		r.status = conf(f);
-		printed(NULL);
-		if (fclose(f) == EOF) {
-			log_warn("%s: fclose", __func__);
-			r.status = -1;
-		} else if (r.status == -1)
-			log_warnx("%s: vmd's taps unknown, no running "
-			    "configuration", __func__);
-		else if (imsg_text(links[CONFIG].iev, IMSG_SYS_TEXT, id, buf,
-		    len) == -1)
-			fatal("%s", __func__);
-	}
+	} else if (imsg_text(links[CONFIG].iev, IMSG_SYS_TEXT, id, buf,
+	    len) == -1)
+		fatal("%s", __func__);
 	free(buf);
 	if (r.status == 0 && facts) {
 		if ((k = kfacts_scan()) == NULL) {
@@ -3202,6 +3191,7 @@ system_recover(struct confirm *cf)
 	size_t		 len;
 
 	if ((runs = system_running(&len)) == NULL) {
+		printed_log();
 		system_recovering(cf, -1, 1, NULL, 0);
 		return;
 	}
@@ -3431,7 +3421,8 @@ system_running(size_t *len)
 		return (NULL);
 	}
 	r = conf(f);
-	printed(NULL);
+	if (r == 0)
+		printed(NULL);
 	if (fclose(f) == EOF) {
 		printf("%% nshd: the running configuration: %s\n",
 		    strerror(errno));
