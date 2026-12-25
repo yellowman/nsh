@@ -139,7 +139,9 @@
 #include <netinet/ip_icmp.h>
 #include <netinet/icmp_var.h>
 #include <netinet/igmp_var.h>
+#define ips_rcvmemdrop ips_fragnomem   /* 8.0 */
 #include <netinet/ip_var.h>
+#undef ips_rcvmemdrop
 #include <netinet/tcp.h>
 #include <netinet/tcp_seq.h>
 #define TCPSTATES
@@ -394,7 +396,7 @@ ip_print(void *p)
 	p(ips_fragmented, "\t%lu output datagram%s fragmented\n");
 	p(ips_ofragments, "\t%lu fragment%s created\n");
 	p(ips_cantfrag, "\t%lu datagram%s that can't be fragmented\n");
-	p1(ips_rcvmemdrop, "\t%lu fragment floods\n");
+	p1(ips_fragnomem, "\t%lu fragment floods\n");
 	p(ips_toolong, "\t%lu packet%s with ip length > max ip packet size\n");
 	p(ips_nogif, "\t%lu tunneling packet%s that can't find gif\n");
 	p(ips_badaddr, "\t%lu datagram%s with bad address in header\n");
@@ -948,7 +950,7 @@ static const struct statfield ip_fields[] = {
 	SF(ipstat, ips_localout), SF(ipstat, ips_rawout),
 	SF(ipstat, ips_odropped), SF(ipstat, ips_noroute),
 	SF(ipstat, ips_fragmented), SF(ipstat, ips_ofragments),
-	SF(ipstat, ips_cantfrag), SF(ipstat, ips_rcvmemdrop),
+	SF(ipstat, ips_cantfrag), SF(ipstat, ips_fragnomem),
 	SF(ipstat, ips_toolong), SF(ipstat, ips_nogif),
 	SF(ipstat, ips_badaddr), SF(ipstat, ips_inswcsum),
 	SF(ipstat, ips_outswcsum), SF(ipstat, ips_notmember),
