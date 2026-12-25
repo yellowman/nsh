@@ -70,8 +70,8 @@ void conf_vnetflowid(FILE *, int, char *);
 void conf_parent(FILE *, int, char *);
 void conf_patch(FILE *, int, char *);
 void conf_ifxflags(FILE *, int, char *);
-void conf_rtables(FILE *);
-void conf_rtables_rtable(FILE *, int);
+int conf_rtables(FILE *);
+int conf_rtables_rtable(FILE *, int);
 void conf_rdomain(FILE *, int, char *);
 void conf_tunnel(FILE *, int, char *);
 void conf_ifmetrics(FILE *, int, struct if_data, char *);
@@ -144,12 +144,14 @@ static void conf_top_arp(FILE *);
 static void conf_top_ndp(FILE *);
 static void conf_top_routes(FILE *);
 static void conf_top_routes6(FILE *);
-static void conf_crontab(FILE *);
+static int conf_crontab(FILE *);
 
 #define CONF_SEP	0	/* a "!" line */
 #define CONF_FUNC	1	/* conf(output) prints the section */
 #define CONF_IFS	2	/* interfaces named name*, or with NULL the rest */
 #define CONF_CTL	3	/* the daemon called name */
+#define CONF_CRONTAB	4	/* crontab rules and install */
+#define CONF_RTABLES	5	/* routing tables and their daemons */
 
 /*
  * CONF_IFS interfaces get started in a specific order
@@ -248,8 +250,8 @@ static const struct {
 	{ CONF_CTL,	"inet",		NULL },
 	{ CONF_CTL,	"sshd",		NULL },
 	{ CONF_CTL,	"vmd",		NULL },
-	{ CONF_FUNC,	NULL,		conf_crontab },
-	{ CONF_FUNC,	NULL,		conf_rtables },
+	{ CONF_CRONTAB,	"crontab",	NULL },
+	{ CONF_RTABLES,	"rtable",	NULL },
 	{ CONF_SEP,	NULL,		NULL },
 	{ CONF_FUNC,	NULL,		conf_nameserver },
 };
@@ -277,6 +279,12 @@ conf(FILE *output)
 		case CONF_CTL:
 			ret = conf_ctl(output, "", confrows[i].name, 0);
 			break;
+		case CONF_CRONTAB:
+			ret = conf_crontab(output);
+			break;
+		case CONF_RTABLES:
+			ret = conf_rtables(output);
+			break;
 		}
 		if (ret == -1)
 			break;
@@ -301,9 +309,6 @@ static const struct {
 	{ conf_top_arp,		"arp" },
 	{ conf_top_ndp,		"ndp" },
 	{ conf_top_routes,	"route" },
-	{ conf_crontab,		"crontab" },
-	{ conf_crontab,		"scheduler" },
-	{ conf_rtables,		"rtable" },
 	{ conf_nameserver,	"nameserver" },
 };
 
@@ -336,7 +341,12 @@ conf_rank(char *line)
 				return i;
 	}
 	for (i = 0; i < nitems(confrows); i++) {
-		if (confrows[i].kind == CONF_CTL &&
+		if (confrows[i].kind == CONF_CRONTAB &&
+		    strcmp(word, "scheduler") == 0)
+			return i;
+		if ((confrows[i].kind == CONF_CTL ||
+		    confrows[i].kind == CONF_CRONTAB ||
+		    confrows[i].kind == CONF_RTABLES) &&
 		    strcmp(confrows[i].name, word) == 0)
 			return i;
 		if (confrows[i].kind != CONF_FUNC)
@@ -403,47 +413,52 @@ conf_top_routes6(FILE *output)
 	conf_routes(output, "route ", AF_INET6, RTF_STATIC, 0);
 }
 
-static void
+static int
 conf_crontab(FILE *output)
 {
 	off_t offset;
 
 	offset = ftello(output);
-	conf_ctl(output, "", "crontab", 0);
+	if (conf_ctl(output, "", "crontab", 0) == -1)
+		return -1;
 	if (offset != ftello(output)) /* we have custom crontab rules */
 		fprintf(output, "crontab install\n");
+	return 0;
 }
 
-void
+int
 conf_rtables(FILE *output)
 {
-	int i, rtableid;
+	int i, rtableid, ret = -1;
 	StringList *rtables;
 
 	rtables = sl_init();
 	if (db_select_rtable_rtables(rtables) < 0) {
 		printf("%% database failure select rtables rtable\n");
-		sl_free(rtables, 1);
-		return;
+		goto done;
 	}
 	for (i = 0; i < rtables->sl_cur; i++) {
 		const char *errmsg = NULL;
 
 		rtableid = strtonum(rtables->sl_str[i], 0, RT_TABLEID_MAX, &errmsg);
-		if (rtableid == 0)
-			continue;
 		if (errmsg) {
 			printf("%% Invalid route table (%d) %s: %s\n",  i,
 			    rtables->sl_str[i], errmsg);
-			continue;
+			goto done;
 		}
-		conf_rtables_rtable(output, rtableid);
+		if (rtableid == 0)
+			continue;
+		if (conf_rtables_rtable(output, rtableid) == -1)
+			goto done;
 	}
+	ret = 0;
 
+done:
 	sl_free(rtables, 1);
+	return ret;
 }
 
-void
+int
 conf_rtables_rtable(FILE *output, int rtableid)
 {
 	struct daemons *d;
@@ -451,10 +466,11 @@ conf_rtables_rtable(FILE *output, int rtableid)
 
 	rtable_name = sl_init();
 
-	if (db_select_name_rtable(rtable_name, rtableid) < 0) {
+	if (db_select_name_rtable(rtable_name, rtableid) < 0 ||
+	    rtable_name->sl_cur == 0) {
 		printf("%% database failure select rtables name\n");
 		sl_free(rtable_name, 1);
-		return;
+		return -1;
 	} else {
 		fprintf(output, "rtable %d", rtableid);
 		if (rtable_name->sl_str[0][0] != '\0')
@@ -477,10 +493,12 @@ conf_rtables_rtable(FILE *output, int rtableid)
 
 	/* conf_ctl() prints nothing for a daemon without rules or a state */
 	for (d = ctl_daemons; d->name != NULL; d++)
-		if (d->rtablemax >= rtableid)
-			conf_ctl(output, " ", d->name, rtableid);
+		if (d->rtablemax >= rtableid &&
+		    conf_ctl(output, " ", d->name, rtableid) == -1)
+			return -1;
 
 	fprintf(output, "!\n");
+	return 0;
 }
 
 /*
