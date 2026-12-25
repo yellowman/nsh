@@ -4074,8 +4074,14 @@ boot_start(void)
 		fatal("%s", __func__);
 	/* logged now: reading what runs drops what was said */
 	printed_log();
-	if (r != 0 || (runs = system_running(&rlen)) == NULL ||
-	    (facts = system_facts(&flen)) == NULL) {
+	/* with no running configuration to compare, plan from empty */
+	if (r == 0 && (runs = system_running(&rlen)) == NULL) {
+		printed_log();
+		log_warnx("boot: cannot read what runs, applying the whole "
+		    "saved configuration");
+		rlen = 0;
+	}
+	if (r != 0 || (facts = system_facts(&flen)) == NULL) {
 		free(saved);
 		free(runs);
 		boot_end(0);
@@ -4102,7 +4108,8 @@ boot_parsed(struct job *j, int32_t status)
 		boot_end(0);
 		return;
 	}
-	if (boot_plan->same) {
+	/* an empty plan proves a match only if we read what runs */
+	if (boot_plan->same && j->keep[1] != NULL) {
 		boot_end(1);
 		return;
 	}

@@ -377,6 +377,9 @@ An
 .Nm
 started again runs it again only if it did not finish or failed.
 .Pp
+If system cannot read the running configuration to plan the boot,
+it applies the entire saved configuration.
+.Pp
 A line that fails is reported and the rest still run: the boot undoes
 nothing.
 .Pp
