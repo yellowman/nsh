@@ -845,8 +845,8 @@ conftree_write(FILE *out, struct cnode *root)
 
 /*
  * The top-level statements stmt names, written as conftree_write()
- * writes them: stmt itself if whole, else each line of stmt's name, as
- * conftree_edit() names lines
+ * writes them: stmt itself if whole, else each line of stmt's name.
+ * A daemon's rules are a statement of their own, even when empty.
  */
 int
 conftree_write_stmt(FILE *out, struct cnode *root, char *stmt, int whole)
@@ -855,6 +855,7 @@ conftree_write_stmt(FILE *out, struct cnode *root, char *stmt, int whole)
 
 	for (i = 0; i < root->nkids; i++)
 		if (whole ? strcmp(root->kids[i]->text, stmt) == 0 :
+		    !root->kids[i]->ordered &&
 		    samename(root->kids[i]->text, stmt))
 			write_node(out, 0, root->kids[i]);
 	return ferror(out) ? -1 : 0;
